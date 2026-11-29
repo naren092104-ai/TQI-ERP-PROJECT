@@ -7,7 +7,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import cors from 'cors';
-import { sendLoginOtp, sendOnboardingCredentialsEmail, sendWorkflowEmail } from './authMailer.js';
+import { sendLoginOtp, sendAccountSetupEmail, sendOnboardingCredentialsEmail, sendWorkflowEmail } from './authMailer.js';
 import * as archiverModule from 'archiver';
 import { pool, getDatabaseStatus, initializeDatabase } from './db/connection.js';
 import { initDatabaseSchema } from './db/init.js';
@@ -1612,18 +1612,15 @@ app.post('/api/internal/cluster-credentials-email', authRateLimit('cluster-crede
   const recipient = String(req.body.to || '').trim().toLowerCase();
   const name = String(req.body.spocName || '').trim();
   const clusterName = String(req.body.clusterName || '').trim();
-  const collegeName = String(req.body.collegeName || '').trim();
-  const temporaryPassword = String(req.body.temporaryPassword || '');
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || !name || !clusterName || !collegeName || temporaryPassword.length < 8 || temporaryPassword.length > 128) {
-    res.status(400).json({ success: false, error: 'Valid recipient, cluster details, and temporary password are required.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || !name || !clusterName) {
+    res.status(400).json({ success: false, error: 'Valid recipient, name, and cluster are required.' });
     return;
   }
 
   try {
-    await sendOnboardingCredentialsEmail({
+    await sendAccountSetupEmail({
       recipient,
       name,
-      temporaryPassword,
       role: 'Cluster Admin',
       clusterName,
       projectRoot: PROJECT_ROOT,
@@ -3131,7 +3128,7 @@ app.post('/api/clusters', requireAuth, async (req: AuthenticatedRequest, res: Re
   // Keep IDs inside clusters.id VARCHAR(64), even for long official college names.
   const clusterId = `${(cleanIdPart || 'cluster').slice(0, 20)}-${randomUUID().slice(0, 8)}-${String(year.id).slice(-8)}`;
   const code = String(req.body.code || `TQI-${district.slice(0, 3).toUpperCase()}`).trim();
-  const temporaryPassword = generateTemporaryPassword();
+  const bootstrapPassword = randomBytes(32).toString('base64url');
 
   if (!collegeName || !district || !spocName || !spocMobile || !adminEmail) {
     res.status(400).json({ success: false, error: 'Cluster name, college, SPOC name, mobile, and Gmail are required.' });
@@ -3197,7 +3194,7 @@ app.post('/api/clusters', requireAuth, async (req: AuthenticatedRequest, res: Re
       res.status(409).json({ success: false, error: 'This Gmail address is already registered to a TQI user. Enter a different Gmail address.' });
       return;
     }
-    passwordHash = await bcrypt.hash(temporaryPassword, 12);
+    passwordHash = await bcrypt.hash(bootstrapPassword, 12);
 
     // Chicken-and-egg between clusters and users: each FK-references the other.
     //   clusters.admin_id   -> users.id   (fk_clusters_admin)
@@ -3239,27 +3236,30 @@ app.post('/api/clusters', requireAuth, async (req: AuthenticatedRequest, res: Re
       ],
     ).catch(() => undefined);
 
-    await recordPasswordEvent({ userId: adminId, action: 'TEMP_PASSWORD_GENERATED', actorId: req.user.id, actorName: req.user.name, actorRole: req.user.role, clusterId, ip: req.ip || req.socket.remoteAddress, userAgent: String(req.headers['user-agent'] || '') }, connection);
     await recordPasswordEvent({ userId: adminId, action: 'FORCE_PASSWORD_CHANGE_ENABLED', actorId: req.user.id, actorName: req.user.name, actorRole: req.user.role, clusterId }, connection);
     await connection.commit();
     connection.release();
     connection = null;
 
-    // Deliver the temporary password only after the account transaction commits.
-    const emailSent = await sendOnboardingCredentialsEmail({
-      recipient: adminEmail,
-      name: adminName,
-      temporaryPassword,
-      role: 'Cluster Admin',
-      clusterName: name,
-      projectRoot: PROJECT_ROOT,
-    });
+    // Send OTP-based account setup; never disclose the random bootstrap secret.
+    let emailSent = false;
+    try {
+      await sendAccountSetupEmail({
+        recipient: adminEmail,
+        name: adminName,
+        role: 'Cluster Admin',
+        clusterName: name,
+        projectRoot: PROJECT_ROOT,
+      });
+      emailSent = true;
+    } catch {
+      console.error('[CREATE_CLUSTER] Account setup email delivery failed after account creation.');
+    }
 
     res.status(201).json({
       success: true,
       emailSent,
       loginEmail: adminEmail,
-      temporaryPassword,
       cluster: mapCluster({ id: clusterId, name, district, college_district: collegeDistrict || null, state: 'Tamil Nadu', code, college_name: collegeName, spoc_name: spocName, spoc_mobile: normalizedPhone, admin_id: adminId, admin_name: adminName, admin_email: adminEmail, admin_phone: normalizedPhone, status: 'Active' }),
       user: serializeUser({ id: adminId, name: adminName, email: adminEmail, role: 'Cluster Admin', cluster_id: clusterId, phone: normalizedPhone, status: 'Active', must_change_password: true }),
     });
@@ -3324,7 +3324,7 @@ app.post('/api/clusters/:id/resend-credentials', requireAuth, authRateLimit('res
 
   let connection: any;
   let admin: any;
-  const temporaryPassword = generateTemporaryPassword();
+  const bootstrapPassword = randomBytes(32).toString('base64url');
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
@@ -3344,7 +3344,7 @@ app.post('/api/clusters/:id/resend-credentials', requireAuth, authRateLimit('res
     admin = rows[0];
     const [recentResendRows] = await connection.query(
       `SELECT id FROM user_password_history
-       WHERE user_id = ? AND action = 'TEMP_PASSWORD_GENERATED'
+      WHERE user_id = ? AND action = 'PASSWORD_RESET'
          AND created_at >= DATE_SUB(NOW(), INTERVAL 60 SECOND)
        ORDER BY created_at DESC LIMIT 1`,
       [admin.user_id],
@@ -3355,13 +3355,12 @@ app.post('/api/clusters/:id/resend-credentials', requireAuth, authRateLimit('res
       res.status(429).json({ success: false, error: 'Credentials were generated recently. Wait 60 seconds before requesting another email.' });
       return;
     }
-    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    const passwordHash = await bcrypt.hash(bootstrapPassword, 10);
     await connection.query(
       "UPDATE users SET password_hash = ?, must_change_password = TRUE, password_reset_at = NOW(), password_reset_by = ?, status = 'Active' WHERE id = ?",
       [passwordHash, req.user.id, admin.user_id],
     );
     await recordPasswordEvent({ userId: admin.user_id, action: 'PASSWORD_RESET', actorId: req.user.id, actorName: req.user.name, actorRole: req.user.role, clusterId: req.params.id, ip: req.ip || req.socket.remoteAddress, userAgent: String(req.headers['user-agent'] || '') }, connection);
-    await recordPasswordEvent({ userId: admin.user_id, action: 'TEMP_PASSWORD_GENERATED', actorId: req.user.id, actorName: req.user.name, actorRole: req.user.role, clusterId: req.params.id }, connection);
     await recordPasswordEvent({ userId: admin.user_id, action: 'FORCE_PASSWORD_CHANGE_ENABLED', actorId: req.user.id, actorName: req.user.name, actorRole: req.user.role, clusterId: req.params.id }, connection);
     await connection.commit();
   } catch (error: any) {
@@ -3375,14 +3374,14 @@ app.post('/api/clusters/:id/resend-credentials', requireAuth, authRateLimit('res
 
   let emailSent = false;
   try {
-    emailSent = await sendOnboardingCredentialsEmail({
+    await sendAccountSetupEmail({
       recipient: admin.admin_email,
       name: admin.admin_name,
-      temporaryPassword,
       role: 'Cluster Admin',
       clusterName: admin.cluster_name,
       projectRoot: PROJECT_ROOT,
     });
+    emailSent = true;
   } catch {
     console.error('[CREDENTIALS RESET] Email delivery failed after the credential update.');
   }
@@ -3390,7 +3389,6 @@ app.post('/api/clusters/:id/resend-credentials', requireAuth, authRateLimit('res
     success: true,
     emailSent,
     loginEmail: admin.admin_email,
-    temporaryPassword,
     clusterName: admin.cluster_name,
   });
 });

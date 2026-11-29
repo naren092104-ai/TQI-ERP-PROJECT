@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { sendSmtpOtp, type SmtpConnect } from './smtpMailer';
+import { sendSmtpMessage, sendSmtpOtp, type SmtpConnect } from './smtpMailer';
 
 interface Env {
   SUPABASE_URL: string;
@@ -54,6 +54,38 @@ const sendWorkerLoginOtp = async (env: Env, recipient: string, name: string, otp
 
   const { connect } = await import('cloudflare:sockets');
   await sendSmtpOtp({ host, port, username, password, from, recipient, name, otp }, connect as unknown as SmtpConnect);
+};
+
+const sendClusterSetupEmail = async (env: Env, recipient: string, name: string, clusterName: string) => {
+  const host = String(env.SMTP_HOST || '').trim();
+  const port = Number(env.SMTP_PORT || 0);
+  const username = String(env.SMTP_USER || '').trim();
+  const password = String(env.SMTP_PASS || '').trim();
+  const from = String(env.SMTP_FROM || '').trim();
+  if (!host || !username || !password || !from || !Number.isInteger(port)) {
+    throw Object.assign(new Error('SMTP credentials are not configured.'), { code: 'SMTP_CONFIGURATION_MISSING' });
+  }
+
+  const escape = (value: string) => value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[character] || character));
+  const safeName = escape(name || 'Cluster Admin');
+  const safeCluster = escape(clusterName || 'your cluster');
+  const text = `Hello ${name || 'Cluster Admin'},\n\nYour TQI Cluster Admin account for ${clusterName || 'your cluster'} is ready. Sign in at the TQI portal using OTP Login and this email address. After email verification, choose your own password. No temporary password is sent.`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f6fb;font-family:Arial,sans-serif;color:#14213d"><main style="max-width:520px;margin:32px auto;padding:32px;background:#fff;border:1px solid #e4e9f2;border-radius:16px"><p style="margin:0 0 8px;color:#2948cc;font-weight:700;letter-spacing:.08em">TALENT QUEST FOR INDIA</p><h1 style="font-size:22px;margin:0 0 16px">Set up your Cluster Admin account</h1><p>Hello ${safeName}, your TQI account for <strong>${safeCluster}</strong> is ready.</p><p>Sign in at the TQI portal with <strong>OTP Login</strong> using this email address. After email verification, choose your own password.</p><p style="color:#52627a">For your security, no temporary password is included in this email.</p></main></body></html>`;
+  const { connect } = await import('cloudflare:sockets');
+  await sendSmtpMessage({
+    host,
+    port,
+    username,
+    password,
+    from,
+    recipient,
+    fromName: 'TQI Account Setup',
+    subject: 'Set up your TQI Cluster Admin account',
+    text,
+    html,
+  }, connect as unknown as SmtpConnect);
 };
 
 const supabaseHeaders = (env: Env) => ({
@@ -226,37 +258,9 @@ const photoType = (caption: unknown, explicitType: unknown) => {
   return 'session';
 };
 
-const sendClusterCredentialsEmail = async (
-  request: Request,
-  env: Env,
-  details: { to: string; spocName: string; clusterName: string; collegeName: string; temporaryPassword: string },
-) => {
-  const webhookUrl = env.EMAIL_WEBHOOK_URL?.trim();
-  if (webhookUrl) {
-    const response = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        to: details.to,
-        subject: 'TQI ERP – Cluster Registration Successful',
-        ...details,
-      }),
-    });
-    return response.ok;
-  }
-
-  const backendApiUrl = (env.BACKEND_API_URL || '').replace(/\/+$/, '');
-  if (!backendApiUrl) return false;
-  const response = await fetch(`${backendApiUrl}/internal/cluster-credentials-email`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: request.headers.get('Authorization') || '',
-    },
-    body: JSON.stringify({ ...details, role: 'Cluster Admin' }),
-  });
-  const result = await response.json().catch(() => null) as any;
-  return response.ok && result?.success === true && result?.emailSent === true;
+const sendClusterCredentialsEmail = async (env: Env, details: { to: string; spocName: string; clusterName: string }) => {
+  await sendClusterSetupEmail(env, details.to, details.spocName, details.clusterName);
+  return true;
 };
 
 const allowedTables = new Set([
@@ -1195,8 +1199,8 @@ export const createWorkerHandler = (otpMailer: typeof sendWorkerLoginOtp = sendW
 
       const clusterId = `cluster-${crypto.randomUUID()}`;
       const adminId = `usr-${crypto.randomUUID()}`;
-      const temporaryPassword = crypto.randomUUID().replace(/-/g, '').slice(0, 16) + 'Aa1!';
-      const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+      const bootstrapPassword = crypto.randomUUID() + crypto.randomUUID();
+      const passwordHash = await bcrypt.hash(bootstrapPassword, 12);
 
       const clusterResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/clusters`, {
         method: 'POST', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
@@ -1220,18 +1224,16 @@ export const createWorkerHandler = (otpMailer: typeof sendWorkerLoginOtp = sendW
 
       let emailSent = false;
       try {
-        emailSent = await sendClusterCredentialsEmail(request, env, {
+        emailSent = await sendClusterCredentialsEmail(env, {
           to: adminEmail,
           spocName,
           clusterName: name,
-          collegeName,
-          temporaryPassword,
         });
       } catch (error) {
         console.error('Unable to deliver cluster credentials email:', error);
       }
 
-      return json({ success: true, emailSent, temporaryPassword, loginEmail: adminEmail, clusterName: name, cluster: Array.isArray(clusterData) ? clusterData[0] : clusterData }, 201, headers);
+      return json({ success: true, emailSent, loginEmail: adminEmail, clusterName: name, cluster: Array.isArray(clusterData) ? clusterData[0] : clusterData }, 201, headers);
     }
 
     const resendClusterCredentials = url.pathname.match(/^\/api\/clusters\/([^/]+)\/resend-credentials$/);
@@ -1259,8 +1261,8 @@ export const createWorkerHandler = (otpMailer: typeof sendWorkerLoginOtp = sendW
         const clusterAdmin = clusterUsers[0];
         if (!clusterAdmin?.email) return json({ success: false, error: 'Cluster Admin account was not found.' }, 404, headers);
 
-        const temporaryPassword = `${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}Aa1!`;
-        const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+        const bootstrapPassword = crypto.randomUUID() + crypto.randomUUID();
+        const passwordHash = await bcrypt.hash(bootstrapPassword, 12);
         const userUpdate = await fetch(`${env.SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(clusterAdmin.id)}`, {
           method: 'PATCH',
           headers: { ...supabaseHeaders(env), Prefer: 'return=minimal' },
@@ -1280,17 +1282,15 @@ export const createWorkerHandler = (otpMailer: typeof sendWorkerLoginOtp = sendW
 
         let emailSent = false;
         try {
-          emailSent = await sendClusterCredentialsEmail(request, env, {
+          emailSent = await sendClusterCredentialsEmail(env, {
             to: String(clusterAdmin.email),
             spocName: String(clusterAdmin.name || 'Cluster Admin'),
             clusterName: String(cluster.name || cluster.id),
-            collegeName: String(cluster.college_name || ''),
-            temporaryPassword,
           });
         } catch (error) {
           console.error('Unable to resend cluster credentials email:', error);
         }
-        return json({ success: true, emailSent, temporaryPassword, loginEmail: clusterAdmin.email, clusterName: cluster.name || cluster.id }, 200, headers);
+        return json({ success: true, emailSent, loginEmail: clusterAdmin.email, clusterName: cluster.name || cluster.id }, 200, headers);
       } catch (error) {
         console.error('Failed to reset cluster credentials:', error);
         return json({ success: false, error: 'Unable to reset cluster credentials.' }, 503, headers);

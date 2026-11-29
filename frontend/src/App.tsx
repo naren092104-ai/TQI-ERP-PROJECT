@@ -827,7 +827,6 @@ export default function App() {
       }
       return {
         emailSent: Boolean(data.emailSent),
-        temporaryPassword: String(data.temporaryPassword || ''),
         loginEmail: String(data.loginEmail || newC.adminEmail || ''),
         clusterName: String(data.cluster?.name || newC.name || ''),
       };
@@ -849,7 +848,6 @@ export default function App() {
     if (!response.ok || !data?.success) throw new Error(data?.error || 'Unable to reset cluster credentials.');
     return {
       emailSent: Boolean(data.emailSent),
-      temporaryPassword: String(data.temporaryPassword || ''),
       loginEmail: String(data.loginEmail || ''),
       clusterName: String(data.clusterName || ''),
     };

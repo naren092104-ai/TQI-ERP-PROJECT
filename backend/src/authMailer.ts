@@ -1,5 +1,6 @@
 import nodemailer, { type SendMailOptions, type Transporter } from 'nodemailer';
 import { renderOtpEmail } from './templates/otpEmailTemplate.js';
+import { renderAccountSetupEmail } from './templates/accountSetupEmailTemplate.js';
 import { renderOnboardingEmail } from './templates/onboardingEmailTemplate.js';
 import { renderWorkflowEmail, WorkflowEmailProps } from './templates/workflowEmailTemplate.js';
 
@@ -106,6 +107,36 @@ export async function sendLoginOtp({
   });
   if (!acceptedRecipients.includes(recipient.trim().toLowerCase())) {
     throw new Error('SMTP server did not accept the OTP recipient.');
+  }
+}
+
+export async function sendAccountSetupEmail({
+  recipient,
+  name,
+  role,
+  clusterName,
+  projectRoot: _projectRoot,
+  loginUrl,
+}: {
+  recipient: string;
+  name: string;
+  role: string;
+  clusterName?: string;
+  projectRoot: string;
+  loginUrl?: string;
+}): Promise<void> {
+  const { from } = readSmtpConfig();
+  const { html, text } = renderAccountSetupEmail({ name, email: recipient, role, clusterName, loginUrl });
+  const acceptedRecipients = await sendMail({
+    from: `TQI Account Setup <${from}>`,
+    to: recipient,
+    subject: 'Set up your TQI account with OTP Login',
+    text,
+    html,
+    headers: { 'X-Auto-Response-Suppress': 'All', 'Auto-Submitted': 'auto-generated' },
+  });
+  if (!acceptedRecipients.includes(recipient.trim().toLowerCase())) {
+    throw new Error('SMTP server did not accept the account-setup recipient.');
   }
 }
 

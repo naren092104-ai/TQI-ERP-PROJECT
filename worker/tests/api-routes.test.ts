@@ -120,7 +120,11 @@ test('OTP request generates a six-digit email code with ten-minute expiry and on
 
 test('SMTP delivery failure never returns success and revokes the hashed code', async () => {
   const patchedRows: any[] = [];
-  sendOtpMail = async () => { throw Object.assign(new Error('SMTP rejected recipient.'), { code: 'SMTP_RESPONSE_550' }); };
+  let attemptedOtp = '';
+  sendOtpMail = async (_recipient, _name, otp) => {
+    attemptedOtp = otp;
+    throw Object.assign(new Error('SMTP rejected recipient.'), { code: 'SMTP_RESPONSE_550' });
+  };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
@@ -144,8 +148,71 @@ test('SMTP delivery failure never returns success and revokes the hashed code', 
   assert.equal(data.code, 'OTP_EMAIL_UNAVAILABLE');
   assert.equal(data.error, 'Unable to send the verification email. Please try again later.');
   assert.ok(data.requestId);
-  assert.doesNotMatch(JSON.stringify(data), /\d{6}/);
+  assert.doesNotMatch(JSON.stringify(data), new RegExp(attemptedOtp));
   assert.ok(patchedRows.some((body) => body.used_at));
+});
+
+test('cluster creation never returns a temporary password when setup email fails', async () => {
+  let insertedUser: any;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/clusters') && init?.method === 'POST') {
+      return supabaseResponse([{ id: 'cluster-new', name: 'Test Cluster', district: 'Test District' }], 201);
+    }
+    if (url.endsWith('/users') && init?.method === 'POST') {
+      insertedUser = JSON.parse(String(init.body));
+      return supabaseResponse([insertedUser], 201);
+    }
+    if (url.includes('/clusters?id=eq.') && init?.method === 'PATCH') return supabaseResponse([]);
+    throw new Error(`Unexpected mocked request: ${url}`);
+  };
+
+  const response = await call('/api/clusters', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token({ id: 'admin-1', role: 'Super Admin' })}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: 'Test Cluster', district: 'Test District', collegeName: 'Test College',
+      spocName: 'Test Admin', spocMobile: '9876543210', adminEmail: 'admin@example.org',
+    }),
+  });
+  const data = await response.json() as any;
+  assert.equal(response.status, 201);
+  assert.equal(data.success, true);
+  assert.equal(data.emailSent, false);
+  assert.equal(data.temporaryPassword, undefined);
+  assert.doesNotMatch(JSON.stringify(data), /bootstrapPassword|Aa1!/);
+  assert.equal(insertedUser.must_change_password, true);
+  assert.match(insertedUser.password_hash, /^\$2[aby]\$/);
+});
+
+test('cluster login reset never returns a temporary password when setup email fails', async () => {
+  let updatedUser: any;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/clusters?')) return supabaseResponse([{ id: 'cluster-1', name: 'Test Cluster', district: 'Test District', college_name: 'Test College', admin_id: 'user-1', academic_year_id: 'year-1' }]);
+    if (url.includes('/users?id=eq.') && init?.method === 'PATCH') {
+      updatedUser = JSON.parse(String(init.body));
+      return supabaseResponse([]);
+    }
+    if (url.includes('/users?')) return supabaseResponse([{ id: 'user-1', name: 'Test Admin', email: 'admin@example.org', status: 'Active' }]);
+    throw new Error(`Unexpected mocked request: ${url}`);
+  };
+
+  const response = await call('/api/clusters/cluster-1/resend-credentials?academicYearId=year-1', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token({ id: 'admin-1', role: 'Super Admin' })}` },
+  });
+  const data = await response.json() as any;
+  assert.equal(response.status, 200);
+  assert.equal(data.success, true);
+  assert.equal(data.emailSent, false);
+  assert.equal(data.temporaryPassword, undefined);
+  assert.doesNotMatch(JSON.stringify(data), /bootstrapPassword|Aa1!/);
+  assert.equal(updatedUser.must_change_password, true);
+  assert.match(updatedUser.password_hash, /^\$2[aby]\$/);
 });
 
 test('unknown account does not receive a false OTP-sent success response', async () => {

@@ -44,8 +44,23 @@ test('cluster creation displays existing duplicate conflict and prevents repeate
     if (pathname.endsWith('/clusters') && route.request().method() === 'POST') {
       createCalls += 1;
       submittedCluster = route.request().postDataJSON();
-      await pendingCreateResponse;
-      await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ success: false, error: 'A cluster for this college and district already exists in the selected academic year.' }) });
+      if (createCalls === 1) {
+        await pendingCreateResponse;
+        await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ success: false, error: 'A cluster for this college and district already exists in the selected academic year.' }) });
+        return;
+      }
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          emailSent: false,
+          loginEmail: 'admin.test@gmail.com',
+          clusterName: 'Theni Community Cluster',
+          temporaryPassword: 'legacy-secret-must-not-render',
+          cluster: { id: 'cluster-test', name: 'Theni Community Cluster', district: 'Dharmapuri', adminEmail: 'admin.test@gmail.com' },
+        }),
+      });
       return;
     }
     if (route.request().method() === 'GET') {
@@ -79,4 +94,9 @@ test('cluster creation displays existing duplicate conflict and prevents repeate
   releaseCreateRequest();
   await submitRequest;
   await expect(page.getByText('A cluster for this college and district already exists in the selected academic year.')).toBeVisible();
+  await submit.click();
+  await expect(page.getByRole('heading', { name: 'Cluster account setup' })).toBeVisible();
+  await expect(page.getByText(/No temporary password is shown/)).toBeVisible();
+  await expect(page.getByText('legacy-secret-must-not-render', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('Temporary password')).toHaveCount(0);
 });

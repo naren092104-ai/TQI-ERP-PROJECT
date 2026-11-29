@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Building2,
   CheckCircle2,
-  ClipboardList,
   GraduationCap,
   GridFour,
   Mail,
@@ -38,16 +37,15 @@ interface ClustersViewProps {
   selectedAcademicYearId?: string;
   userRole?: string;
   onNavigate: (tab: TabType, targetId?: string) => void;
-  onAddCluster?: (cluster: Partial<Cluster>) => void | Promise<void | boolean | { emailSent: boolean; temporaryPassword?: string; loginEmail?: string; clusterName?: string }>;
+  onAddCluster?: (cluster: Partial<Cluster>) => void | Promise<void | boolean | { emailSent: boolean; loginEmail?: string; clusterName?: string }>;
   onUpdateCluster?: (id: string, cluster: Partial<Cluster>) => void | Promise<void | boolean>;
-  onResendCredentials?: (id: string) => Promise<{ emailSent: boolean; temporaryPassword: string; loginEmail: string; clusterName: string }>;
+  onResendCredentials?: (id: string) => Promise<{ emailSent: boolean; loginEmail: string; clusterName: string }>;
   onDeleteCluster?: (id: string) => Promise<void>;
 }
 
 interface CredentialDisplay {
   clusterName: string;
   loginEmail: string;
-  temporaryPassword: string;
   emailSent: boolean;
 }
 
@@ -254,19 +252,18 @@ export const ClustersView: React.FC<ClustersViewProps> = ({
       setDrawerMode(null);
       const credentialResult = typeof result === 'object' && result !== null ? result : null;
       const emailSent = credentialResult ? credentialResult.emailSent : true;
-      if (drawerMode === 'create' && credentialResult?.temporaryPassword) {
+      if (drawerMode === 'create' && credentialResult) {
         setCredentialDisplay({
           clusterName: credentialResult.clusterName || payload.name || payload.collegeName || 'New cluster',
           loginEmail: credentialResult.loginEmail || payload.adminEmail || '',
-          temporaryPassword: credentialResult.temporaryPassword,
           emailSent,
         });
       }
       setToast(drawerMode === 'edit'
         ? 'Cluster changes saved.'
         : emailSent
-          ? 'Cluster created. Login email and temporary password sent to the SPOC email.'
-          : 'Cluster created, but the credentials email was not sent. Check the server SMTP configuration.');
+          ? 'Cluster created. OTP sign-in and password setup instructions were emailed to the SPOC.'
+          : 'Cluster created. Setup email failed; no temporary password was exposed. Use Reset Login to retry when email is available.');
     } catch (error: any) {
       setFormError(error?.message || 'Unable to save cluster.');
     } finally {
@@ -278,7 +275,7 @@ export const ClustersView: React.FC<ClustersViewProps> = ({
   const resetClusterCredentials = async (cluster: Cluster) => {
     if (!onResendCredentials) return;
     if (resendInFlight.current.has(cluster.id)) return;
-    if (!window.confirm(`Reset the login password for ${cluster.name}? A new temporary password will be generated.`)) return;
+    if (!window.confirm(`Reset the login for ${cluster.name}? The Cluster Admin will verify by email OTP and choose a new password.`)) return;
     resendInFlight.current.add(cluster.id);
     setResettingCredentialsFor(cluster.id);
     try {
@@ -286,10 +283,9 @@ export const ClustersView: React.FC<ClustersViewProps> = ({
       setCredentialDisplay({
         clusterName: result.clusterName || cluster.name,
         loginEmail: result.loginEmail || cluster.adminEmail || '',
-        temporaryPassword: result.temporaryPassword,
         emailSent: result.emailSent,
       });
-      setToast(result.emailSent ? 'New login credentials emailed to the SPOC.' : 'Email could not be sent; copy the temporary password below.');
+      setToast(result.emailSent ? 'OTP sign-in and password setup instructions sent to the SPOC.' : 'Email could not be sent. No password was exposed; retry Reset Login when email is available.');
     } catch (error: any) {
       setToast(error?.message || 'Unable to reset cluster credentials.');
     } finally {
@@ -307,16 +303,6 @@ export const ClustersView: React.FC<ClustersViewProps> = ({
       setToast(`${cluster.name} deleted or deactivated.`);
     } catch (error: any) {
       setToast(error?.message || 'Unable to delete cluster.');
-    }
-  };
-
-  const copyTemporaryPassword = async () => {
-    if (!credentialDisplay?.temporaryPassword) return;
-    try {
-      await navigator.clipboard.writeText(credentialDisplay.temporaryPassword);
-      setToast('Temporary password copied.');
-    } catch {
-      setToast('Unable to copy password from this browser.');
     }
   };
 
@@ -632,21 +618,17 @@ export const ClustersView: React.FC<ClustersViewProps> = ({
         <section role="dialog" aria-modal="true" aria-labelledby="cluster-credentials-title" className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 id="cluster-credentials-title" className="text-lg font-bold text-[#10234E]">Cluster login credentials</h2>
+              <h2 id="cluster-credentials-title" className="text-lg font-bold text-[#10234E]">Cluster account setup</h2>
               <p className="mt-1 text-sm text-slate-500">{credentialDisplay.clusterName}</p>
             </div>
             <button type="button" onClick={() => setCredentialDisplay(null)} aria-label="Close credentials" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-4 w-4" /></button>
           </div>
           <p className={`mt-4 rounded-xl border px-3 py-2.5 text-sm ${credentialDisplay.emailSent ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
-            {credentialDisplay.emailSent ? `Credentials were emailed to ${credentialDisplay.loginEmail}.` : `Email could not be sent to ${credentialDisplay.loginEmail}. Copy and share this password securely; SMTP delivery needs valid configuration.`}
+            {credentialDisplay.emailSent
+              ? `Setup instructions were emailed to ${credentialDisplay.loginEmail}. The admin signs in with OTP and chooses a new password.`
+              : `Setup email could not be sent to ${credentialDisplay.loginEmail}. No temporary password is shown. Use Reset Login to retry when email delivery is available.`}
           </p>
-          <label className="mt-4 block text-xs font-semibold text-slate-600">Temporary password
-            <div className="mt-1.5 flex gap-2">
-              <input readOnly value={credentialDisplay.temporaryPassword} className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-sm text-slate-900" />
-              <button type="button" onClick={() => void copyTemporaryPassword()} className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"><ClipboardList className="h-4 w-4" />Copy</button>
-            </div>
-          </label>
-          <p className="mt-3 text-xs text-slate-500">The Cluster Admin must change this password at first sign-in. Share it only with the intended recipient.</p>
+          <p className="mt-3 text-xs text-slate-500">The Cluster Admin verifies ownership of this email with a one-time code and creates their own password.</p>
           <div className="mt-5 flex justify-end"><button type="button" onClick={() => setCredentialDisplay(null)} className="rounded-xl bg-[#0B3D91] px-4 py-2.5 text-sm font-semibold text-white">Done</button></div>
         </section>
       </div>}

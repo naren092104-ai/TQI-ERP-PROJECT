@@ -11,13 +11,20 @@ export type SmtpConnect = (
   options: { secureTransport: 'starttls' },
 ) => SmtpSocket;
 
-export interface SmtpOtpOptions {
+export interface SmtpMessageOptions {
   host: string;
   port: number;
   username: string;
   password: string;
   from: string;
   recipient: string;
+  fromName: string;
+  subject: string;
+  text: string;
+  html: string;
+}
+
+export interface SmtpOtpOptions extends Omit<SmtpMessageOptions, 'fromName' | 'subject' | 'text' | 'html'> {
   name: string;
   otp: string;
 }
@@ -117,12 +124,14 @@ class SmtpSession {
 
 const emailIsValid = (value: string) => /^[^\s@<>\r\n]+@[^\s@<>\r\n]+\.[^\s@<>\r\n]+$/.test(value);
 
-export async function sendSmtpOtp(options: SmtpOtpOptions, connect: SmtpConnect): Promise<void> {
+export async function sendSmtpMessage(options: SmtpMessageOptions, connect: SmtpConnect): Promise<void> {
   if (!Number.isInteger(options.port) || options.port !== 587) throw safeSmtpError('SMTP_PORT_UNSUPPORTED');
   if (!emailIsValid(options.username) || !emailIsValid(options.from) || !emailIsValid(options.recipient)) {
     throw safeSmtpError('SMTP_ADDRESS_INVALID');
   }
-  if (!options.password || !/^\d{6}$/.test(options.otp)) throw safeSmtpError('SMTP_CONFIGURATION_INVALID');
+  if (!options.host || !options.password || /[\r\n]/.test(options.fromName) || /[\r\n]/.test(options.subject)) {
+    throw safeSmtpError('SMTP_CONFIGURATION_INVALID');
+  }
 
   const socket = connect({ hostname: options.host, port: options.port }, { secureTransport: 'starttls' });
   const session = new SmtpSession(socket);
@@ -141,13 +150,10 @@ export async function sendSmtpOtp(options: SmtpOtpOptions, connect: SmtpConnect)
     await session.command('DATA', 354);
 
     const boundary = `tqi-${crypto.randomUUID()}`;
-    const safeName = escapeHtml(options.name || 'TQI user');
-    const text = `Hello ${options.name || 'TQI user'},\n\nYour Talent Quest for India sign-in code is ${options.otp}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`;
-    const html = `<!doctype html><html><body style="margin:0;background:#f3f6fb;font-family:Arial,sans-serif;color:#14213d"><main style="max-width:520px;margin:32px auto;padding:32px;background:#fff;border:1px solid #e4e9f2;border-radius:16px"><p style="margin:0 0 8px;color:#2948cc;font-weight:700;letter-spacing:.08em">TALENT QUEST FOR INDIA</p><h1 style="font-size:22px;margin:0 0 16px">Your sign-in code</h1><p>Hello ${safeName}, use this one-time code to sign in:</p><p style="margin:24px 0;padding:16px;text-align:center;border-radius:12px;background:#f1f5ff;color:#1838c8;font-size:32px;font-weight:700;letter-spacing:.4em">${options.otp}</p><p>This code expires in <strong>10 minutes</strong>. If you did not request it, ignore this email.</p></main></body></html>`;
     const message = [
-      `From: TQI Secure Access <${options.from}>`,
+      `From: ${options.fromName} <${options.from}>`,
       `To: ${options.recipient}`,
-      'Subject: Your TQI sign-in verification code',
+      `Subject: ${options.subject}`,
       `Date: ${new Date().toUTCString()}`,
       `Message-ID: <${crypto.randomUUID()}@tqi-erp>`,
       'MIME-Version: 1.0',
@@ -157,12 +163,12 @@ export async function sendSmtpOtp(options: SmtpOtpOptions, connect: SmtpConnect)
       'Content-Type: text/plain; charset=UTF-8',
       'Content-Transfer-Encoding: base64',
       '',
-      base64Lines(text),
+      base64Lines(options.text),
       `--${boundary}`,
       'Content-Type: text/html; charset=UTF-8',
       'Content-Transfer-Encoding: base64',
       '',
-      base64Lines(html),
+      base64Lines(options.html),
       `--${boundary}--`,
     ].join('\r\n');
     await session.writeData(message);
@@ -173,4 +179,18 @@ export async function sendSmtpOtp(options: SmtpOtpOptions, connect: SmtpConnect)
   } finally {
     await session.close().catch(() => undefined);
   }
+}
+
+export async function sendSmtpOtp(options: SmtpOtpOptions, connect: SmtpConnect): Promise<void> {
+  if (!/^\d{6}$/.test(options.otp)) throw safeSmtpError('SMTP_CONFIGURATION_INVALID');
+  const safeName = escapeHtml(options.name || 'TQI user');
+  const text = `Hello ${options.name || 'TQI user'},\n\nYour Talent Quest for India sign-in code is ${options.otp}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f6fb;font-family:Arial,sans-serif;color:#14213d"><main style="max-width:520px;margin:32px auto;padding:32px;background:#fff;border:1px solid #e4e9f2;border-radius:16px"><p style="margin:0 0 8px;color:#2948cc;font-weight:700;letter-spacing:.08em">TALENT QUEST FOR INDIA</p><h1 style="font-size:22px;margin:0 0 16px">Your sign-in code</h1><p>Hello ${safeName}, use this one-time code to sign in:</p><p style="margin:24px 0;padding:16px;text-align:center;border-radius:12px;background:#f1f5ff;color:#1838c8;font-size:32px;font-weight:700;letter-spacing:.4em">${options.otp}</p><p>This code expires in <strong>10 minutes</strong>. If you did not request it, ignore this email.</p></main></body></html>`;
+  await sendSmtpMessage({
+    ...options,
+    fromName: 'TQI Secure Access',
+    subject: 'Your TQI sign-in verification code',
+    text,
+    html,
+  }, connect);
 }

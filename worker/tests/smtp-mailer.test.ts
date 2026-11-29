@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sendSmtpOtp, type SmtpConnect, type SmtpSocket } from '../src/smtpMailer';
+import { sendSmtpMessage, sendSmtpOtp, type SmtpConnect, type SmtpSocket } from '../src/smtpMailer';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -31,7 +31,7 @@ function fakeSmtpConnect(finalDataCode = 250) {
         else if (value.startsWith('MAIL FROM:')) response = '250 sender ok\r\n';
         else if (value.startsWith('RCPT TO:')) response = '250 recipient ok\r\n';
         else if (value === 'DATA\r\n') response = '354 send message\r\n';
-        else if (value.startsWith('From: TQI Secure Access') && value.endsWith('\r\n.\r\n')) response = `${finalDataCode} ${finalDataCode === 250 ? 'queued' : 'recipient rejected'}\r\n`;
+        else if (value.startsWith('From: ') && value.endsWith('\r\n.\r\n')) response = `${finalDataCode} ${finalDataCode === 250 ? 'queued' : 'recipient rejected'}\r\n`;
         else if (value === 'QUIT\r\n') response = '221 closing connection\r\n';
         else throw new Error('Unexpected SMTP command in test.');
         controller.enqueue(encoder.encode(response));
@@ -81,5 +81,20 @@ test('SMTP OTP uses STARTTLS, authenticates only after TLS, and waits for server
 test('SMTP OTP fails when the SMTP server rejects the message after DATA', async () => {
   const smtp = fakeSmtpConnect(550);
   await assert.rejects(sendSmtpOtp(options, smtp.connect), (error: any) => error.code === 'SMTP_RESPONSE_550');
+  assert.ok(smtp.wasClosed());
+});
+
+test('SMTP account setup notice accepts the message without including a temporary password', async () => {
+  const smtp = fakeSmtpConnect();
+  await sendSmtpMessage({
+    ...options,
+    fromName: 'TQI Account Setup',
+    subject: 'Set up your TQI account with OTP Login',
+    text: 'Use OTP Login with your email and choose your own password.',
+    html: '<p>Use OTP Login and choose your own password.</p>',
+  }, smtp.connect);
+  const data = smtp.secureCommands.find((command) => command.startsWith('From: TQI Account Setup')) || '';
+  assert.ok(data);
+  assert.equal(data.includes(options.password), false);
   assert.ok(smtp.wasClosed());
 });
