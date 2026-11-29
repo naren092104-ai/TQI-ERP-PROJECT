@@ -10,8 +10,7 @@ const env = {
   SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
   JWT_SECRET: secret,
   CORS_ORIGINS: 'https://tqi-erp-project.pages.dev',
-  OTP_FROM_EMAIL: 'no-reply@autorevives.com',
-  EMAIL: undefined as { send: (message: any) => Promise<{ messageId: string }> } | undefined,
+  BACKEND_API_URL: 'https://backend.example.test/api',
 };
 const originalFetch = globalThis.fetch;
 
@@ -75,18 +74,19 @@ test('password sign-in keeps the existing password hash and issues an eight-hour
 test('OTP request generates a six-digit email code with ten-minute expiry and one-minute resend cooldown', async () => {
   let insertedOtp: any;
   let emailedCode = '';
-  let emailMessage: any;
+  let relayAuthorization = '';
   const requestedUrls: string[] = [];
-  env.EMAIL = {
-    send: async (message) => {
-      emailMessage = message;
-      emailedCode = message.text.match(/code is (\d{6})/)?.[1] || '';
-      return { messageId: 'cf-message-accepted' };
-    },
-  };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     requestedUrls.push(url);
+    if (url.endsWith('/internal/login-otp-email')) {
+      relayAuthorization = new Headers(init?.headers).get('Authorization') || '';
+      const payload = JSON.parse(String(init?.body));
+      emailedCode = payload.otp;
+      assert.equal(payload.recipient, 'user@example.org');
+      assert.equal(payload.name, 'TQI User');
+      return supabaseResponse({ success: true, emailSent: true });
+    }
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !init?.method) return supabaseResponse([]);
     if (url.includes('/auth_otps?email=') && init?.method === 'PATCH') return supabaseResponse([]);
@@ -108,24 +108,20 @@ test('OTP request generates a six-digit email code with ten-minute expiry and on
   assert.equal(response.status, 200);
   assert.equal(data.otpRequired, true);
   assert.match(emailedCode, /^\d{6}$/);
-  assert.equal(emailMessage.to, 'user@example.org');
-  assert.equal(emailMessage.from.email, 'no-reply@autorevives.com');
-  assert.equal(emailMessage.subject, 'Your TQI sign-in verification code');
+  assert.equal(relayAuthorization, `Bearer ${secret}`);
+  assert.ok(requestedUrls.includes('https://backend.example.test/api/internal/login-otp-email'));
   assert.match(insertedOtp.otp_hash, /^\$2[aby]\$/);
   assert.equal(insertedOtp.attempts, 0);
   assert.ok(expiry - beforeRequest >= 9 * 60 * 1000);
   assert.ok(expiry - beforeRequest <= 10 * 60 * 1000 + 5000);
   assert.ok(requestedUrls.some((url) => url.includes('created_at=gte.')));
-  delete env.EMAIL;
 });
 
-test('OTP delivery failure never returns success and revokes the hashed code', async () => {
+test('SMTP relay failure never returns success and revokes the hashed code', async () => {
   const patchedRows: any[] = [];
-  env.EMAIL = {
-    send: async () => { throw Object.assign(new Error('provider private detail'), { code: 'E_SENDER_DOMAIN_NOT_CONFIGURED' }); },
-  };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
+    if (url.endsWith('/internal/login-otp-email')) return supabaseResponse({ success: false, emailSent: false }, 503);
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !init?.method) return supabaseResponse([]);
     if (url.includes('/auth_otps?email=') && init?.method === 'PATCH') {
@@ -145,17 +141,16 @@ test('OTP delivery failure never returns success and revokes the hashed code', a
   assert.equal(response.status, 503);
   assert.equal(data.success, false);
   assert.equal(data.code, 'OTP_EMAIL_UNAVAILABLE');
-  assert.equal(data.error, 'The sign-in email sender is not verified yet. Please contact the administrator.');
+  assert.equal(data.error, 'Unable to send the verification email. Please try again later.');
   assert.ok(data.requestId);
-  assert.doesNotMatch(JSON.stringify(data), /provider private detail|\d{6}/);
+  assert.doesNotMatch(JSON.stringify(data), /\d{6}/);
   assert.ok(patchedRows.some((body) => body.used_at));
-  delete env.EMAIL;
 });
 
 test('unknown account does not receive a false OTP-sent success response', async () => {
   let mailCalls = 0;
-  env.EMAIL = { send: async () => { mailCalls += 1; return { messageId: 'not-sent' }; } };
   globalThis.fetch = async (input) => {
+    if (String(input).endsWith('/internal/login-otp-email')) mailCalls += 1;
     if (String(input).includes('/users?email=')) return supabaseResponse([]);
     throw new Error('Unknown accounts must not query or create OTP rows.');
   };
@@ -169,7 +164,6 @@ test('unknown account does not receive a false OTP-sent success response', async
   assert.equal(data.success, false);
   assert.equal(data.code, 'ACCOUNT_NOT_FOUND');
   assert.equal(mailCalls, 0);
-  delete env.EMAIL;
 });
 
 test('Supabase transport failure returns sanitized 503 instead of a Worker exception', async () => {
@@ -189,9 +183,9 @@ test('Supabase transport failure returns sanitized 503 instead of a Worker excep
 
 test('OTP resend cooldown returns 429 and never claims a new email was sent', async () => {
   let mailCalls = 0;
-  env.EMAIL = { send: async () => { mailCalls += 1; return { messageId: 'not-sent' }; } };
   globalThis.fetch = async (input) => {
     const url = String(input);
+    if (url.endsWith('/internal/login-otp-email')) mailCalls += 1;
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !url.includes('created_at=gte.')) {
       return supabaseResponse([{ created_at: new Date().toISOString() }]);
@@ -209,7 +203,6 @@ test('OTP resend cooldown returns 429 and never claims a new email was sent', as
   assert.equal(data.code, 'OTP_RESEND_COOLDOWN');
   assert.equal(data.success, false);
   assert.equal(mailCalls, 0);
-  delete env.EMAIL;
 });
 
 test('six-digit OTP sign-in consumes the one-time code and returns the same role-aware session shape', async () => {

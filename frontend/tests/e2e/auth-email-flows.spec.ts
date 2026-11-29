@@ -100,14 +100,14 @@ test('OTP email failure stays on the email step and does not claim delivery', as
   await page.route('**/api/auth/request-otp', async (route) => route.fulfill({
     status: 503,
     contentType: 'application/json',
-    body: JSON.stringify({ success: false, code: 'OTP_EMAIL_UNAVAILABLE', requestId: 'request-safe-id', error: 'The sign-in email sender is not verified yet. Please contact the administrator.' }),
+    body: JSON.stringify({ success: false, code: 'OTP_EMAIL_UNAVAILABLE', requestId: 'request-safe-id', error: 'Unable to send the verification email. Please try again later.' }),
   }));
 
   await page.goto('/');
   await page.getByRole('tab', { name: 'OTP Login' }).click();
   await page.locator('#login-email').fill('user@example.org');
   await page.getByRole('button', { name: 'Send OTP' }).click();
-  await expect(page.getByRole('alert')).toContainText('sender is not verified');
+  await expect(page.getByRole('alert')).toContainText('Unable to send the verification email');
   await expect(page.getByRole('heading', { name: 'Welcome to TQI ERP' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'OTP Sent Successfully!' })).toHaveCount(0);
   await expect(page.getByLabel('OTP digit 1')).toHaveCount(0);

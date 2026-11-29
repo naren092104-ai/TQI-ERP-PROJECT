@@ -37,10 +37,13 @@ const safeSmtpErrorCode = (error: unknown): string => {
   return String(smtpError?.code || smtpError?.responseCode || 'unknown').slice(0, 40);
 };
 
-async function sendMail(options: SendMailOptions): Promise<void> {
+async function sendMail(options: SendMailOptions): Promise<string[]> {
   const transporter = createSmtpTransporter();
   try {
-    await transporter.sendMail(options);
+    const result = await transporter.sendMail(options);
+    return (result.accepted || []).map((address: string | { address: string }) => (
+      typeof address === 'string' ? address : address.address
+    ).toLowerCase());
   } catch (error) {
     // Never log recipient, message content, reset links, OTPs, or SMTP credentials.
     console.error(`[SMTP] Email delivery failed (code: ${safeSmtpErrorCode(error)}).`);
@@ -90,7 +93,7 @@ export async function sendLoginOtp({
 }): Promise<void> {
   const { from } = readSmtpConfig();
   const { html, text } = renderOtpEmail({ name, otp, expiryMinutes });
-  await sendMail({
+  const acceptedRecipients = await sendMail({
     from: `TQI Secure Access <${from}>`,
     to: recipient,
     subject: 'Your TQI sign-in verification code',
@@ -101,6 +104,9 @@ export async function sendLoginOtp({
       'Auto-Submitted': 'auto-generated',
     },
   });
+  if (!acceptedRecipients.includes(recipient.trim().toLowerCase())) {
+    throw new Error('SMTP server did not accept the OTP recipient.');
+  }
 }
 
 export async function sendOnboardingCredentialsEmail({

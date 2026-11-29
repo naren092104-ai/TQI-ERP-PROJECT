@@ -5,17 +5,6 @@ interface Env {
   SUPABASE_SERVICE_ROLE_KEY: string;
   JWT_SECRET: string;
   BACKEND_API_URL?: string;
-  EMAIL_WEBHOOK_URL?: string;
-  OTP_FROM_EMAIL?: string;
-  EMAIL?: {
-    send: (message: {
-      to: string;
-      from: { email: string; name: string };
-      subject: string;
-      text: string;
-      html: string;
-    }) => Promise<{ messageId: string }>;
-  };
   CORS_ORIGINS?: string;
 }
 
@@ -47,27 +36,37 @@ const safeMailErrorCode = (error: unknown) => {
   return /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'UNKNOWN';
 };
 
-const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (character) => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-}[character] || character));
+const sendLoginOtpViaBackend = async (env: Env, recipient: string, name: string, otp: string) => {
+  const backendApiUrl = (env.BACKEND_API_URL || '').trim().replace(/\/+$/, '');
+  if (!backendApiUrl) throw Object.assign(new Error('SMTP relay URL is not configured.'), { code: 'SMTP_RELAY_NOT_CONFIGURED' });
 
-const sendWorkerLoginOtp = async (env: Env, recipient: string, name: string, otp: string) => {
-  if (!env.EMAIL) throw Object.assign(new Error('Cloudflare Email Sending is not bound to this Worker.'), { code: 'EMAIL_BINDING_MISSING' });
-  const from = String(env.OTP_FROM_EMAIL || '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(from)) {
-    throw Object.assign(new Error('OTP_FROM_EMAIL is missing or invalid.'), { code: 'EMAIL_SENDER_NOT_CONFIGURED' });
+  let relayUrl: URL;
+  try {
+    relayUrl = new URL(`${backendApiUrl}/internal/login-otp-email`);
+  } catch {
+    throw Object.assign(new Error('SMTP relay URL is invalid.'), { code: 'SMTP_RELAY_URL_INVALID' });
+  }
+  if (relayUrl.protocol !== 'https:') {
+    throw Object.assign(new Error('SMTP relay must use HTTPS.'), { code: 'SMTP_RELAY_HTTPS_REQUIRED' });
   }
 
-  const safeName = escapeHtml(name || 'TQI user');
-  const text = `Hello ${name || 'TQI user'},\n\nYour Talent Quest for India sign-in code is ${otp}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`;
-  const html = `<!doctype html><html><body style="margin:0;background:#f3f6fb;font-family:Arial,sans-serif;color:#14213d"><main style="max-width:520px;margin:32px auto;padding:32px;background:#fff;border:1px solid #e4e9f2;border-radius:16px"><p style="margin:0 0 8px;color:#2948cc;font-weight:700;letter-spacing:.08em">TALENT QUEST FOR INDIA</p><h1 style="font-size:22px;margin:0 0 16px">Your sign-in code</h1><p>Hello ${safeName}, use this one-time code to sign in:</p><p style="margin:24px 0;padding:16px;text-align:center;border-radius:12px;background:#f1f5ff;color:#1838c8;font-size:32px;font-weight:700;letter-spacing:.4em">${otp}</p><p>This code expires in <strong>10 minutes</strong>. If you did not request it, ignore this email.</p></main></body></html>`;
-  return env.EMAIL.send({
-    to: recipient,
-    from: { email: from, name: 'TQI Secure Access' },
-    subject: 'Your TQI sign-in verification code',
-    text,
-    html,
+  const response = await fetch(relayUrl, {
+    method: 'POST',
+    redirect: 'error',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${env.JWT_SECRET}`,
+    },
+    body: JSON.stringify({ recipient, name, otp }),
   });
+  const result = await response.json().catch(() => null) as any;
+  if (!response.ok || result?.success !== true || result?.emailSent !== true) {
+    throw Object.assign(new Error('SMTP relay did not accept the OTP email.'), {
+      code: 'SMTP_RELAY_REJECTED',
+      status: response.status,
+    });
+  }
+  return result;
 };
 
 const supabaseHeaders = (env: Env) => ({
@@ -531,25 +530,18 @@ export default {
 
       try {
         stage = 'email_delivery';
-        const delivery = await sendWorkerLoginOtp(env, email, String(user.name || 'TQI user'), otp);
-        if (!delivery?.messageId) throw Object.assign(new Error('Email provider did not accept the message.'), { code: 'EMAIL_ACCEPTANCE_MISSING' });
+        await sendLoginOtpViaBackend(env, email, String(user.name || 'TQI user'), otp);
         console.log(JSON.stringify({ event: 'auth.otp.email_accepted', requestId }));
       } catch (error) {
         const providerCode = safeMailErrorCode(error);
-        logOtpFailure('email_delivery', { providerCode });
+        const upstreamStatus = Number((error as { status?: unknown } | null)?.status);
+        logOtpFailure('email_delivery', { providerCode, ...(Number.isInteger(upstreamStatus) ? { upstreamStatus } : {}) });
         await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
             method: 'PATCH',
             headers: supabaseHeaders(env),
             body: JSON.stringify({ used_at: new Date().toISOString() }),
         }).catch(() => undefined);
-        const message = providerCode === 'EMAIL_BINDING_MISSING' || providerCode === 'EMAIL_SENDER_NOT_CONFIGURED'
-          ? 'Email delivery is not configured for this service. Please contact the administrator.'
-          : providerCode === 'E_SENDER_DOMAIN_NOT_AVAILABLE' || providerCode === 'E_SENDER_DOMAIN_NOT_CONFIGURED' || providerCode === 'E_SENDER_NOT_VERIFIED'
-            ? 'The sign-in email sender is not verified yet. Please contact the administrator.'
-            : providerCode === 'E_RECIPIENT_PLAN_RESTRICTED'
-              ? 'The email service is not enabled for this recipient. Please contact the administrator.'
-              : 'Unable to send the verification email. Please try again later.';
-        return json({ success: false, error: message, requestId, code: 'OTP_EMAIL_UNAVAILABLE' }, 503, headers);
+        return json({ success: false, error: 'Unable to send the verification email. Please try again later.', requestId, code: 'OTP_EMAIL_UNAVAILABLE' }, 503, headers);
       }
 
       return json({ ...generic, requestId, expiresAt, expiresInSeconds: Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000)) }, 200, headers);
