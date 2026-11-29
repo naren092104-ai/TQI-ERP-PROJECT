@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
 import { createHmac } from 'node:crypto';
 import { afterEach, test } from 'node:test';
-import worker from '../src/index';
+import { createWorkerHandler } from '../src/index';
 
 const secret = 'worker-test-secret-that-is-long-enough';
 const env = {
@@ -13,6 +13,8 @@ const env = {
   BACKEND_API_URL: 'https://backend.example.test/api',
 };
 const originalFetch = globalThis.fetch;
+let sendOtpMail: (recipient: string, name: string, otp: string) => Promise<void> = async () => undefined;
+const worker = createWorkerHandler(async (_env, recipient, name, otp) => sendOtpMail(recipient, name, otp));
 
 function token(claims: Record<string, unknown>) {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -45,6 +47,7 @@ function makeUser(overrides: Record<string, unknown> = {}) {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  sendOtpMail = async () => undefined;
 });
 
 test('reported dashboard reads reject unauthenticated callers before querying Supabase', async () => {
@@ -74,19 +77,17 @@ test('password sign-in keeps the existing password hash and issues an eight-hour
 test('OTP request generates a six-digit email code with ten-minute expiry and one-minute resend cooldown', async () => {
   let insertedOtp: any;
   let emailedCode = '';
-  let relayAuthorization = '';
+  let mailedRecipient = '';
+  let mailedName = '';
   const requestedUrls: string[] = [];
+  sendOtpMail = async (recipient, name, otp) => {
+    mailedRecipient = recipient;
+    mailedName = name;
+    emailedCode = otp;
+  };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     requestedUrls.push(url);
-    if (url.endsWith('/internal/login-otp-email')) {
-      relayAuthorization = new Headers(init?.headers).get('Authorization') || '';
-      const payload = JSON.parse(String(init?.body));
-      emailedCode = payload.otp;
-      assert.equal(payload.recipient, 'user@example.org');
-      assert.equal(payload.name, 'TQI User');
-      return supabaseResponse({ success: true, emailSent: true });
-    }
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !init?.method) return supabaseResponse([]);
     if (url.includes('/auth_otps?email=') && init?.method === 'PATCH') return supabaseResponse([]);
@@ -108,8 +109,8 @@ test('OTP request generates a six-digit email code with ten-minute expiry and on
   assert.equal(response.status, 200);
   assert.equal(data.otpRequired, true);
   assert.match(emailedCode, /^\d{6}$/);
-  assert.equal(relayAuthorization, `Bearer ${secret}`);
-  assert.ok(requestedUrls.includes('https://backend.example.test/api/internal/login-otp-email'));
+  assert.equal(mailedRecipient, 'user@example.org');
+  assert.equal(mailedName, 'TQI User');
   assert.match(insertedOtp.otp_hash, /^\$2[aby]\$/);
   assert.equal(insertedOtp.attempts, 0);
   assert.ok(expiry - beforeRequest >= 9 * 60 * 1000);
@@ -117,11 +118,11 @@ test('OTP request generates a six-digit email code with ten-minute expiry and on
   assert.ok(requestedUrls.some((url) => url.includes('created_at=gte.')));
 });
 
-test('SMTP relay failure never returns success and revokes the hashed code', async () => {
+test('SMTP delivery failure never returns success and revokes the hashed code', async () => {
   const patchedRows: any[] = [];
+  sendOtpMail = async () => { throw Object.assign(new Error('SMTP rejected recipient.'), { code: 'SMTP_RESPONSE_550' }); };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/internal/login-otp-email')) return supabaseResponse({ success: false, emailSent: false }, 503);
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !init?.method) return supabaseResponse([]);
     if (url.includes('/auth_otps?email=') && init?.method === 'PATCH') {
@@ -149,8 +150,8 @@ test('SMTP relay failure never returns success and revokes the hashed code', asy
 
 test('unknown account does not receive a false OTP-sent success response', async () => {
   let mailCalls = 0;
+  sendOtpMail = async () => { mailCalls += 1; };
   globalThis.fetch = async (input) => {
-    if (String(input).endsWith('/internal/login-otp-email')) mailCalls += 1;
     if (String(input).includes('/users?email=')) return supabaseResponse([]);
     throw new Error('Unknown accounts must not query or create OTP rows.');
   };
@@ -183,9 +184,9 @@ test('Supabase transport failure returns sanitized 503 instead of a Worker excep
 
 test('OTP resend cooldown returns 429 and never claims a new email was sent', async () => {
   let mailCalls = 0;
+  sendOtpMail = async () => { mailCalls += 1; };
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith('/internal/login-otp-email')) mailCalls += 1;
     if (url.includes('/users?email=')) return supabaseResponse([makeUser()]);
     if (url.includes('/auth_otps?email=') && !url.includes('created_at=gte.')) {
       return supabaseResponse([{ created_at: new Date().toISOString() }]);

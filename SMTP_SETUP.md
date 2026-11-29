@@ -10,7 +10,7 @@ Gmail SMTP authentication was verified successfully and a test message was accep
 - `SMTP_FROM`: approved sender address
 - `SMTP_TEST_RECIPIENT`: authorized test recipient
 
-OTP requests from the Cloudflare Worker are forwarded over HTTPS to the existing backend's authenticated `/internal/login-otp-email` relay. The backend sends them with this SMTP configuration; Cloudflare Email Sending and a separate sender subdomain are not required.
+OTP requests are sent directly from the Cloudflare Worker to this SMTP server over STARTTLS on port 587. The existing SMTP settings are stored as encrypted Worker secrets; credentials are never included in the frontend or Worker source. Cloudflare Email Sending and a separate sender subdomain are not required.
 
 ## Verification commands
 ```powershell

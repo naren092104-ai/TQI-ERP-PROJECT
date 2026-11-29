@@ -1,10 +1,16 @@
 import bcrypt from 'bcryptjs';
+import { sendSmtpOtp, type SmtpConnect } from './smtpMailer';
 
 interface Env {
   SUPABASE_URL: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
   JWT_SECRET: string;
   BACKEND_API_URL?: string;
+  SMTP_HOST?: string;
+  SMTP_PORT?: string;
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
+  SMTP_FROM?: string;
   CORS_ORIGINS?: string;
 }
 
@@ -36,37 +42,18 @@ const safeMailErrorCode = (error: unknown) => {
   return /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'UNKNOWN';
 };
 
-const sendLoginOtpViaBackend = async (env: Env, recipient: string, name: string, otp: string) => {
-  const backendApiUrl = (env.BACKEND_API_URL || '').trim().replace(/\/+$/, '');
-  if (!backendApiUrl) throw Object.assign(new Error('SMTP relay URL is not configured.'), { code: 'SMTP_RELAY_NOT_CONFIGURED' });
-
-  let relayUrl: URL;
-  try {
-    relayUrl = new URL(`${backendApiUrl}/internal/login-otp-email`);
-  } catch {
-    throw Object.assign(new Error('SMTP relay URL is invalid.'), { code: 'SMTP_RELAY_URL_INVALID' });
-  }
-  if (relayUrl.protocol !== 'https:') {
-    throw Object.assign(new Error('SMTP relay must use HTTPS.'), { code: 'SMTP_RELAY_HTTPS_REQUIRED' });
+const sendWorkerLoginOtp = async (env: Env, recipient: string, name: string, otp: string) => {
+  const host = String(env.SMTP_HOST || '').trim();
+  const port = Number(env.SMTP_PORT || 0);
+  const username = String(env.SMTP_USER || '').trim();
+  const password = String(env.SMTP_PASS || '').trim();
+  const from = String(env.SMTP_FROM || '').trim();
+  if (!host || !username || !password || !from || !Number.isInteger(port)) {
+    throw Object.assign(new Error('SMTP credentials are not configured.'), { code: 'SMTP_CONFIGURATION_MISSING' });
   }
 
-  const response = await fetch(relayUrl, {
-    method: 'POST',
-    redirect: 'error',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${env.JWT_SECRET}`,
-    },
-    body: JSON.stringify({ recipient, name, otp }),
-  });
-  const result = await response.json().catch(() => null) as any;
-  if (!response.ok || result?.success !== true || result?.emailSent !== true) {
-    throw Object.assign(new Error('SMTP relay did not accept the OTP email.'), {
-      code: 'SMTP_RELAY_REJECTED',
-      status: response.status,
-    });
-  }
-  return result;
+  const { connect } = await import('cloudflare:sockets');
+  await sendSmtpOtp({ host, port, username, password, from, recipient, name, otp }, connect as unknown as SmtpConnect);
 };
 
 const supabaseHeaders = (env: Env) => ({
@@ -323,7 +310,7 @@ const verifyJwt = async (token: string, secret: string) => {
   return payload;
 };
 
-export default {
+export const createWorkerHandler = (otpMailer: typeof sendWorkerLoginOtp = sendWorkerLoginOtp) => ({
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const origin = request.headers.get('Origin') || '';
@@ -530,7 +517,7 @@ export default {
 
       try {
         stage = 'email_delivery';
-        await sendLoginOtpViaBackend(env, email, String(user.name || 'TQI user'), otp);
+        await otpMailer(env, email, String(user.name || 'TQI user'), otp);
         console.log(JSON.stringify({ event: 'auth.otp.email_accepted', requestId }));
       } catch (error) {
         const providerCode = safeMailErrorCode(error);
@@ -1479,4 +1466,6 @@ export default {
 
     return json({ success: false, error: 'Method not allowed.' }, 405, headers);
   },
-};
+});
+
+export default createWorkerHandler();
