@@ -1223,9 +1223,9 @@ app.post('/api/auth/request-otp', authRateLimit('request-otp', 5, 15 * 60 * 1000
 
     let otpConnection: any;
     let otpId: number;
-    const otp = String(randomInt(0, 10000)).padStart(4, '0');
+    const otp = String(randomInt(0, 1000000)).padStart(6, '0');
     const otpHash = await bcrypt.hash(otp, 10);
-    const expiryMinutes = 5;
+    const expiryMinutes = 10;
     try {
       otpConnection = await pool.getConnection();
       await otpConnection.beginTransaction();
@@ -1247,7 +1247,7 @@ app.post('/api/auth/request-otp', authRateLimit('request-otp', 5, 15 * 60 * 1000
 
       await otpConnection.query('UPDATE auth_otps SET used_at = NOW() WHERE email = ? AND used_at IS NULL', [email]);
       const [insertResult] = await otpConnection.query(
-        'INSERT INTO auth_otps (email, otp_hash, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))',
+        'INSERT INTO auth_otps (email, otp_hash, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 10 MINUTE))',
         [email, otpHash],
       );
       otpId = Number(insertResult.insertId);
@@ -1282,13 +1282,13 @@ app.post('/api/internal/login-otp-email', authRateLimit('login-otp-email', 30, 1
   const recipient = String(req.body.recipient || '').trim().toLowerCase();
   const name = String(req.body.name || 'TQI user').trim().slice(0, 120) || 'TQI user';
   const otp = String(req.body.otp || '').trim();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || !/^\d{4}$/.test(otp)) {
-    res.status(400).json({ success: false, error: 'A valid recipient and four-digit code are required.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || !/^\d{6}$/.test(otp)) {
+    res.status(400).json({ success: false, error: 'A valid recipient and six-digit code are required.' });
     return;
   }
 
   try {
-    await sendLoginOtp({ recipient, name, otp, projectRoot: PROJECT_ROOT, expiryMinutes: 5 });
+    await sendLoginOtp({ recipient, name, otp, projectRoot: PROJECT_ROOT, expiryMinutes: 10 });
     res.json({ success: true, emailSent: true });
   } catch (error: any) {
     console.error('[AUTH OTP] Worker email delivery failed (code:', error?.code || 'unknown', ').');

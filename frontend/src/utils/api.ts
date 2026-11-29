@@ -1,8 +1,9 @@
 const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
 const isProduction = import.meta.env.PROD;
-// Vercel routes same-origin /api requests to the backend service. Set
-// VITE_API_URL explicitly when deploying the frontend outside Vercel.
-export const API_BASE_URL = (configuredApiUrl || '/api').replace(/\/+$/, '');
+// Cloudflare Pages and the API Worker are separate deployments. Keep the
+// production Worker as the safe fallback while allowing build-time override.
+const productionWorkerApiUrl = 'https://tqi-erp-api.naren092104.workers.dev/api';
+export const API_BASE_URL = (configuredApiUrl || (isProduction ? productionWorkerApiUrl : '/api')).replace(/\/+$/, '');
 const externalApiOrigin = /^https?:\/\//i.test(API_BASE_URL)
   ? new URL(API_BASE_URL).origin
   : '';

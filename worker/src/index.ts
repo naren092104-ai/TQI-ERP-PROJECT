@@ -11,7 +11,7 @@ interface Env {
 
 const corsHeaders = (origin: string, env: Env) => {
   const allowed = (env.CORS_ORIGINS || '').split(',').map((v) => v.trim()).filter(Boolean);
-  const ok = !origin || allowed.includes(origin) || origin.endsWith('.pages.dev');
+  const ok = !origin || allowed.includes(origin);
   return {
     'Access-Control-Allow-Origin': ok ? origin : 'null',
     'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
@@ -24,12 +24,12 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
   headers: { 'Content-Type': 'application/json', ...headers },
 });
 
-const generateFourDigitOtp = () => {
+const generateSixDigitOtp = () => {
   let value: number;
   do {
     value = crypto.getRandomValues(new Uint32Array(1))[0];
-  } while (value >= 4_294_960_000);
-  return String(value % 10_000).padStart(4, '0');
+  } while (value >= 4_294_000_000);
+  return String(value % 1_000_000).padStart(6, '0');
 };
 
 const supabaseHeaders = (env: Env) => ({
@@ -57,6 +57,113 @@ const authenticatedUser = async (request: Request, env: Env) => {
   } catch {
     return null;
   }
+};
+
+const isSuperAdmin = (user: any) => ['super admin', 'super_admin'].includes(String(user?.role || '').trim().toLowerCase());
+
+const serializeWorkerUser = (row: any) => ({
+  id: String(row.id),
+  name: String(row.name || ''),
+  email: String(row.email || ''),
+  role: isSuperAdmin(row) ? 'Super Admin' : 'Cluster Admin',
+  clusterId: row.cluster_id || 'all',
+  clusterName: row.cluster_name || '',
+  phone: row.phone || '',
+  status: row.status || 'Active',
+  mustChangePassword: Boolean(row.must_change_password),
+  passwordStatus: row.must_change_password ? 'TEMPORARY' : 'SET',
+  passwordCreatedAt: row.password_created_at || row.password_changed_at || row.created_at || null,
+  passwordChangedAt: row.password_changed_at || null,
+  passwordResetAt: row.password_reset_at || null,
+  passwordResetBy: row.password_reset_by || null,
+});
+
+const serializeWorkerAcademicYear = (row: any) => ({
+  id: String(row.id),
+  name: String(row.name || ''),
+  startDate: row.start_date || null,
+  endDate: row.end_date || null,
+  isActive: Boolean(row.is_active),
+  status: row.status || (row.is_active ? 'ACTIVE' : 'DRAFT'),
+  archivedAt: row.archived_at || null,
+});
+
+const serializeWorkerNotification = (row: any) => ({
+  id: String(row.id),
+  title: row.title || 'TQI notification',
+  message: row.message || '',
+  type: row.type || 'system',
+  isRead: Boolean(row.is_read),
+  timeAgo: row.created_at ? new Date(row.created_at).toLocaleString() : 'Just now',
+});
+
+const serializeWorkerAuditLog = (row: any) => ({
+  id: String(row.id),
+  timestamp: row.created_at,
+  userId: row.user_id,
+  userName: row.user_name || '',
+  userRole: row.role || '',
+  action: row.action,
+  module: row.module,
+  recordId: row.record_id,
+  clusterId: row.cluster_id,
+  clusterName: row.cluster_id || '',
+  details: row.details,
+});
+
+const serializeWorkerMaintenance = (row: any) => row ? ({
+  id: String(row.id || 'website_maintenance'),
+  enabled: Boolean(row.enabled),
+  title: String(row.title || 'Website Under Maintenance'),
+  message: String(row.message || 'We are currently performing scheduled maintenance and system improvements. Please check back shortly.'),
+  expectedCompletion: row.expected_completion || null,
+  showCountdown: Boolean(row.show_countdown),
+  autoDisable: Boolean(row.auto_disable),
+  enabledAt: row.enabled_at || null,
+  enabledBy: row.enabled_by || null,
+  disabledAt: row.disabled_at || null,
+  disabledBy: row.disabled_by || null,
+  updatedAt: row.updated_at || null,
+}) : null;
+
+const workerSnapshotTables = [
+  'academic_years','clusters','users','panchayats','villages','students','volunteers','schools','modules',
+  'academic_setup','sessions','attendance_sessions','student_attendance','volunteer_attendance','lesson_plans',
+  'module_resources','session_photos','session_photo_submissions','session_photo_delete_requests','session_reports',
+  'session_report_photos','session_submissions','finance_entries','finance_reports','finance_report_history',
+  'approvals','date_change_requests','notifications','audit_logs','maintenance_settings','tqi_settings',
+];
+
+const createWorkerSnapshot = async (env: Env, kind: 'manual' | 'pre-reset', createdBy?: string) => {
+  const snapshot: Record<string, unknown[]> = {};
+  const counts: Record<string, number> = {};
+  for (const table of workerSnapshotTables) {
+    const tableRows: any[] = [];
+    let offset = 0;
+    while (true) {
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${table}?select=*&limit=1000&offset=${offset}`, {
+        headers: { ...supabaseHeaders(env), Range: `${offset}-${offset + 999}` },
+      });
+      const rows = await response.json().catch(() => null) as any;
+      if (!response.ok || !Array.isArray(rows)) throw new Error(`Unable to snapshot ${table}.`);
+      tableRows.push(...rows);
+      if (rows.length < 1000) break;
+      offset += rows.length;
+    }
+    snapshot[table] = tableRows;
+    counts[table] = tableRows.length;
+  }
+
+  const id = `tqi-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID().slice(0, 8)}`;
+  const createdAt = new Date().toISOString();
+  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups`, {
+    method: 'POST',
+    headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
+    body: JSON.stringify({ id, kind, created_by: createdBy || null, counts, snapshot, status: 'READY', includes_uploads: false, created_at: createdAt }),
+  });
+  const rows = await response.json().catch(() => null) as any;
+  if (!response.ok) throw new Error('Unable to store the Supabase backup snapshot. Apply migration 003 before using backups.');
+  return { id, snapshot, counts, backup: Array.isArray(rows) ? rows[0] : rows };
 };
 
 const resolveWorkerAcademicYear = async (request: Request, env: Env) => {
@@ -218,11 +325,16 @@ export default {
       const body = await request.json() as any;
       const email = String(body.email || '').trim().toLowerCase();
       const otp = String(body.otp || '').trim();
+      if (!email || !/^\d{6}$/.test(otp)) return json({ success: false, error: 'Email and a 6-digit verification code are required.' }, 400, headers);
       const userResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/users?email=eq.${encodeURIComponent(email)}&select=*`, { headers: supabaseHeaders(env) });
       const users = await userResponse.json() as any[];
       const otpResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null&attempts=lt.5&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&order=created_at.desc&limit=1`, { headers: supabaseHeaders(env) });
       const otpRows = await otpResponse.json() as any[];
       const user = users[0];
+      const isActiveSuperAdmin = isSuperAdmin(user);
+      if (user && !isActiveSuperAdmin && String(user.status || '').trim().toLowerCase() !== 'active') {
+        return json({ success: false, error: 'This user account is inactive.' }, 403, headers);
+      }
       if (!user || !otpRows[0] || !(await bcrypt.compare(otp, otpRows[0].otp_hash))) {
         if (otpRows[0]) {
           const attempts = Number(otpRows[0].attempts || 0) + 1;
@@ -329,9 +441,9 @@ export default {
       const latestRequest = recentRows[0]?.created_at ? new Date(recentRows[0].created_at).getTime() : 0;
       if (recentRows.length >= 5 || (latestRequest && Date.now() - latestRequest < 60_000)) return json(generic, 200, headers);
 
-      const otp = generateFourDigitOtp();
+      const otp = generateSixDigitOtp();
       const otpHash = await bcrypt.hash(otp, 12);
-      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
       await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
         method: 'PATCH',
         headers: supabaseHeaders(env),
@@ -402,53 +514,292 @@ export default {
 
     if (request.method === 'GET' && dashboardReads[url.pathname]) {
       const route = dashboardReads[url.pathname];
-      let query = `${env.SUPABASE_URL}/rest/v1/${route.table}?select=*&limit=1000`;
-      const academicYearId = url.searchParams.get('academicYearId');
-      const clusterId = url.searchParams.get('clusterId');
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (route.table === 'users' && !isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can access user management.' }, 403, headers);
+
+      const queryUrl = new URL(`${env.SUPABASE_URL}/rest/v1/${route.table}`);
+      queryUrl.searchParams.set('select', '*');
+      queryUrl.searchParams.set('limit', String(Math.min(Math.max(Number(url.searchParams.get('limit') || 1000), 1), 1000)));
+      const requestedAcademicYearId = url.searchParams.get('academicYearId') || '';
+      const clusterScopedTables = new Set(['clusters','panchayats','villages','students','volunteers','sessions','attendance_sessions','lesson_plans','finance_entries','finance_reports','approvals','date_change_requests','session_reports','session_submissions']);
       const yearScopedTables = new Set(['academic_setup','panchayats','villages','students','volunteers','modules','sessions','attendance_sessions','lesson_plans','finance_entries','finance_reports','approvals','date_change_requests','session_reports','session_submissions','session_photos','schools']);
-      if (academicYearId && yearScopedTables.has(route.table)) query += `&academic_year_id=eq.${encodeURIComponent(academicYearId)}`;
-      if (clusterId && clusterId !== 'all') query += `&cluster_id=eq.${encodeURIComponent(clusterId)}`;
-      const response = await fetch(query, { headers: supabaseHeaders(env) });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to read data.' }, 400, headers);
+      let academicYearId = requestedAcademicYearId;
+      if (yearScopedTables.has(route.table)) {
+        const academicYear = await resolveWorkerAcademicYear(request, env);
+        if (!academicYear) return json({ success: false, error: 'No academic year is available.' }, 404, headers);
+        academicYearId = academicYear.id;
+        queryUrl.searchParams.set('academic_year_id', `eq.${academicYearId}`);
+      }
+
+      if (route.table === 'notifications') {
+        queryUrl.searchParams.set('or', `(user_id.is.null,user_id.eq.${user.id})`);
+      } else if (route.table === 'audit_logs' && !isSuperAdmin(user)) {
+        queryUrl.searchParams.set('cluster_id', `eq.${user.cluster_id || ''}`);
+      } else if (route.table === 'audit_logs' && url.searchParams.get('clusterId') && url.searchParams.get('clusterId') !== 'all') {
+        queryUrl.searchParams.set('cluster_id', `eq.${url.searchParams.get('clusterId')}`);
+      } else if (clusterScopedTables.has(route.table)) {
+        const requestedClusterId = url.searchParams.get('clusterId') || '';
+        const clusterId = isSuperAdmin(user)
+          ? requestedClusterId
+          : await resolveWorkerClusterId(env, user, academicYearId, requestedClusterId);
+        if (clusterId && clusterId !== 'all') queryUrl.searchParams.set('cluster_id', `eq.${clusterId}`);
+      }
+
+      const orderColumn = ['tqi_settings','maintenance_settings'].includes(route.table) ? 'updated_at' : 'created_at';
+      if (['audit_logs','notifications','academic_years','users','tqi_settings','maintenance_settings'].includes(route.table)) {
+        queryUrl.searchParams.set('order', `${orderColumn}.desc`);
+      }
+      const response = await fetch(queryUrl, { headers: supabaseHeaders(env) });
+      const data = await response.json().catch(() => null) as any;
+      if (!response.ok) {
+        console.error(`Worker read failed for ${route.table}:`, { status: response.status, code: data?.code || 'unknown' });
+        return json({ success: false, error: 'Unable to load data. Please try again.' }, 503, headers);
+      }
+
+      const rows = Array.isArray(data) ? data : [];
+      if (route.table === 'academic_years') {
+        const academicYears = rows.map(serializeWorkerAcademicYear);
+        return json({ success: true, academicYears, data: academicYears }, 200, headers);
+      }
+      if (route.table === 'users') {
+        const users = rows.filter((row) => String(row.status || '').toLowerCase() === 'active').map(serializeWorkerUser);
+        return json({ success: true, users, data: users }, 200, headers);
+      }
+      if (route.table === 'notifications') {
+        const notifications = rows.map(serializeWorkerNotification);
+        return json({ success: true, notifications, data: notifications }, 200, headers);
+      }
+      if (route.table === 'audit_logs') {
+        const auditLogs = rows.map(serializeWorkerAuditLog);
+        return json({ success: true, auditLogs, data: auditLogs }, 200, headers);
+      }
+      if (route.table === 'tqi_settings') {
+        const setting = rows.find((row) => row.setting_key === 'finance_officer_name');
+        return json({ success: true, financeOfficerName: String(setting?.setting_value || 'TQI Finance Team'), settings: rows }, 200, headers);
+      }
+      if (route.table === 'maintenance_settings') {
+        return json({ success: true, maintenance: serializeWorkerMaintenance(rows[0] || null) }, 200, { ...headers, 'Cache-Control': 'no-store' });
+      }
       return json({ success: true, [route.responseKey]: data, data }, 200, headers);
     }
 
+    if (url.pathname === '/api/settings/finance' && request.method === 'PUT') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can update finance settings.' }, 403, headers);
+      const body = await request.json().catch(() => ({})) as any;
+      const financeOfficerName = String(body.financeOfficerName || '').trim().replace(/\s+/g, ' ');
+      if (!financeOfficerName) return json({ success: false, error: 'Finance officer name is required.' }, 400, headers);
+
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/tqi_settings?on_conflict=setting_key`, {
+        method: 'POST',
+        headers: { ...supabaseHeaders(env), Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({ setting_key: 'finance_officer_name', setting_value: financeOfficerName, updated_by: user.id, updated_at: new Date().toISOString() }),
+      });
+      if (!response.ok) return json({ success: false, error: 'Unable to save the finance officer name.' }, 503, headers);
+      return json({ success: true, financeOfficerName }, 200, headers);
+    }
+
+    const maintenanceAction = url.pathname.match(/^\/api\/system\/maintenance(?:\/(enable|disable))?$/);
+    if (maintenanceAction && (request.method === 'PUT' || request.method === 'POST')) {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can manage maintenance mode.' }, 403, headers);
+
+      const mode = maintenanceAction[1] || (request.method === 'PUT' ? 'update' : '');
+      if (!mode) return json({ success: false, error: 'Choose enable or disable.' }, 400, headers);
+      const body = await request.json().catch(() => ({})) as any;
+      const now = new Date().toISOString();
+      const disabling = mode === 'disable';
+      const expectedCompletion = body.expectedCompletion ? new Date(body.expectedCompletion) : null;
+      if (!disabling && (!expectedCompletion || Number.isNaN(expectedCompletion.getTime()) || expectedCompletion.getTime() <= Date.now() || body.showCountdown !== true)) {
+        return json({ success: false, error: 'A future maintenance end time and enabled countdown are required.' }, 400, headers);
+      }
+
+      const payload = disabling
+        ? { id: 'website_maintenance', enabled: false, disabled_at: now, disabled_by: user.id, updated_at: now }
+        : {
+            id: 'website_maintenance',
+            enabled: true,
+            title: String(body.title || '').trim() || 'Website Under Maintenance',
+            message: String(body.message || '').trim() || 'We are currently performing scheduled maintenance and system improvements. Please check back shortly.',
+            expected_completion: expectedCompletion?.toISOString() || null,
+            show_countdown: true,
+            auto_disable: Boolean(body.autoDisable),
+            enabled_at: now,
+            enabled_by: user.id,
+            disabled_at: null,
+            disabled_by: null,
+            updated_at: now,
+          };
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/maintenance_settings?on_conflict=id`, {
+        method: 'POST',
+        headers: { ...supabaseHeaders(env), Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify(payload),
+      });
+      const rows = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: 'Unable to update maintenance settings. Please try again.' }, 503, headers);
+      const maintenance = serializeWorkerMaintenance(Array.isArray(rows) ? rows[0] : rows);
+      const event = disabling ? 'MAINTENANCE_DISABLED' : mode === 'enable' ? 'MAINTENANCE_ENABLED' : 'MAINTENANCE_UPDATED';
+      await fetch(`${env.SUPABASE_URL}/rest/v1/audit_logs`, {
+        method: 'POST',
+        headers: { ...supabaseHeaders(env), Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          id: crypto.randomUUID(), user_id: user.id, user_name: user.name || user.email || 'Super Admin',
+          role: 'Super Admin', action: event, module: 'SYSTEM', record_id: 'website_maintenance',
+          details: JSON.stringify({ title: maintenance?.title, enabled: maintenance?.enabled, status: 'SUCCESS' }),
+        }),
+      }).catch(() => undefined);
+      return json({ success: true, maintenance, message: disabling ? 'Maintenance mode disabled successfully.' : `Maintenance ${mode === 'enable' ? 'mode enabled' : 'settings updated'} successfully.` }, 200, headers);
+    }
+
+    if (url.pathname === '/api/notifications/read-all' && request.method === 'PUT') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/notifications?is_read=eq.false&or=(user_id.is.null,user_id.eq.${encodeURIComponent(user.id)})`, {
+        method: 'PATCH',
+        headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
+        body: JSON.stringify({ is_read: true }),
+      });
+      const rows = await response.json().catch(() => []) as any[];
+      if (!response.ok) return json({ success: false, error: 'Unable to mark notifications as read.' }, 503, headers);
+      return json({ success: true, updatedCount: Array.isArray(rows) ? rows.length : 0 }, 200, headers);
+    }
+
+    const notificationRead = url.pathname.match(/^\/api\/notifications\/([^/]+)\/read$/);
+    if (notificationRead && request.method === 'PUT') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/notifications?id=eq.${encodeURIComponent(notificationRead[1])}&or=(user_id.is.null,user_id.eq.${encodeURIComponent(user.id)})`, {
+        method: 'PATCH',
+        headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
+        body: JSON.stringify({ is_read: true }),
+      });
+      const rows = await response.json().catch(() => []) as any[];
+      if (!response.ok) return json({ success: false, error: 'Unable to mark notification as read.' }, 503, headers);
+      if (!Array.isArray(rows) || !rows.length) return json({ success: false, error: 'Notification not found.' }, 404, headers);
+      return json({ success: true }, 200, headers);
+    }
+
     if (url.pathname === '/api/academic-years' && request.method === 'POST') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can manage academic years.' }, 403, headers);
       const body = await request.json() as any;
       const name = String(body.name || '').trim();
-      if (!name) return json({ success: false, error: 'Academic year name is required.' }, 400, headers);
+      if (body.copyMode && body.copyMode !== 'fresh') {
+        return json({ success: false, error: 'Academic-year data copying is not yet available on the Cloudflare Worker API. No year was created.' }, 501, headers);
+      }
+      const startDate = body.startDate ? String(body.startDate) : null;
+      const endDate = body.endDate ? String(body.endDate) : null;
+      if (!/^\d{4}-\d{4}$/.test(name) || !startDate || !endDate || Number.isNaN(Date.parse(startDate)) || Number.isNaN(Date.parse(endDate)) || Date.parse(endDate) < Date.parse(startDate)) {
+        return json({ success: false, error: 'Provide a valid academic year name, start date, and end date.' }, 400, headers);
+      }
+      const duplicateResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?name=eq.${encodeURIComponent(name)}&select=id&limit=1`, { headers: supabaseHeaders(env) });
+      const duplicates = await duplicateResponse.json().catch(() => []) as any[];
+      if (!duplicateResponse.ok) return json({ success: false, error: 'Unable to verify academic year name.' }, 503, headers);
+      if (duplicates.length) return json({ success: false, error: 'This academic year already exists.' }, 409, headers);
+
       const payload = {
         id: `academic-year-${crypto.randomUUID()}`,
         name,
-        start_date: body.startDate || null,
-        end_date: body.endDate || null,
-        is_active: body.isActive === true,
-        status: body.isActive === true ? 'ACTIVE' : 'DRAFT',
+        start_date: startDate,
+        end_date: endDate,
+        is_active: false,
+        status: 'DRAFT',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
-      if (payload.is_active) {
-        await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?is_active=eq.true`, { method: 'PATCH', headers: supabaseHeaders(env), body: JSON.stringify({ is_active: false, status: 'DRAFT' }) });
-      }
       const response = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years`, { method: 'POST', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' }, body: JSON.stringify(payload) });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to create academic year.' }, 400, headers);
-      return json({ success: true, data: Array.isArray(data) ? data[0] : data }, 201, headers);
+      const data = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: data?.code === '23505' ? 'This academic year already exists.' : 'Unable to create academic year.' }, data?.code === '23505' ? 409 : 503, headers);
+      let created = Array.isArray(data) ? data[0] : data;
+      if (body.isActive === true) {
+        const activation = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(created.id)}`, {
+          method: 'PATCH', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
+          body: JSON.stringify({ is_active: true, status: 'ACTIVE', updated_at: new Date().toISOString() }),
+        });
+        const activatedRows = await activation.json().catch(() => null) as any;
+        if (!activation.ok) return json({ success: false, error: 'Academic year was created as a draft, but could not be activated.', data: serializeWorkerAcademicYear(created) }, 503, headers);
+        const deactivate = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=neq.${encodeURIComponent(created.id)}&is_active=eq.true`, {
+          method: 'PATCH', headers: supabaseHeaders(env),
+          body: JSON.stringify({ is_active: false, status: 'DRAFT', updated_at: new Date().toISOString() }),
+        });
+        if (!deactivate.ok) return json({ success: false, error: 'Academic year was activated, but the previous active year could not be updated.' }, 503, headers);
+        created = Array.isArray(activatedRows) ? activatedRows[0] : activatedRows;
+      }
+      return json({ success: true, data: serializeWorkerAcademicYear(created) }, 201, headers);
     }
 
     const academicYearUpdateBeforeGuard = url.pathname.match(/^\/api\/academic-years\/([^/]+)$/);
     if (academicYearUpdateBeforeGuard && request.method === 'PUT') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can manage academic years.' }, 403, headers);
       const body = await request.json() as any;
       const id = academicYearUpdateBeforeGuard[1];
       const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-      if (body.name !== undefined) updates.name = String(body.name).trim();
+      if (body.name !== undefined) {
+        const name = String(body.name).trim();
+        const [startYear, endYear] = name.split('-').map(Number);
+        if (!/^\d{4}-\d{4}$/.test(name) || endYear <= startYear) return json({ success: false, error: 'Academic year name must use YYYY-YYYY format.' }, 400, headers);
+        updates.name = name;
+      }
       if (body.startDate !== undefined) updates.start_date = body.startDate || null;
       if (body.endDate !== undefined) updates.end_date = body.endDate || null;
       if (body.isActive !== undefined) { updates.is_active = body.isActive === true; updates.status = body.isActive === true ? 'ACTIVE' : 'DRAFT'; }
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' }, body: JSON.stringify(updates) });
-      const data = await response.json();
-      return json({ success: response.ok, data }, response.ok ? 200 : 400, headers);
+      const currentResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}&select=id,status`, { headers: supabaseHeaders(env) });
+      const currentRows = await currentResponse.json().catch(() => null) as any;
+      if (!currentResponse.ok) return json({ success: false, error: 'Unable to load academic year.' }, 503, headers);
+      if (!Array.isArray(currentRows) || !currentRows.length) return json({ success: false, error: 'Academic year not found.' }, 404, headers);
+      if (String(currentRows[0].status || '').toUpperCase() === 'ARCHIVED') return json({ success: false, error: 'Archived academic years are read-only.' }, 409, headers);
+      if (updates.is_active === true) {
+        const activation = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}`, {
+          method: 'PATCH', headers: supabaseHeaders(env),
+          body: JSON.stringify({ ...updates, is_active: true, status: 'ACTIVE' }),
+        });
+        if (!activation.ok) return json({ success: false, error: 'Unable to update academic year.' }, 503, headers);
+        const deactivation = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=neq.${encodeURIComponent(id)}&is_active=eq.true`, {
+          method: 'PATCH', headers: supabaseHeaders(env),
+          body: JSON.stringify({ is_active: false, status: 'DRAFT', updated_at: new Date().toISOString() }),
+        });
+        if (!deactivation.ok) return json({ success: false, error: 'Academic year updated, but the previous active year could not be updated.' }, 503, headers);
+        const readback = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}&select=*`, { headers: supabaseHeaders(env) });
+        const updatedRows = await readback.json().catch(() => null) as any;
+        return json({ success: readback.ok, data: serializeWorkerAcademicYear(Array.isArray(updatedRows) ? updatedRows[0] : null) }, readback.ok ? 200 : 503, headers);
+      }
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}&select=*`, { method: 'PATCH', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' }, body: JSON.stringify(updates) });
+      const data = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: 'Unable to update academic year.' }, 503, headers);
+      const updatedYear = Array.isArray(data) ? data[0] : data;
+      if (!updatedYear) return json({ success: false, error: 'Academic year not found.' }, 404, headers);
+      return json({ success: true, data: serializeWorkerAcademicYear(updatedYear) }, 200, headers);
+    }
+
+    const academicYearActivate = url.pathname.match(/^\/api\/academic-years\/([^/]+)\/activate$/);
+    if (academicYearActivate && request.method === 'POST') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Only Super Admin can activate academic years.' }, 403, headers);
+      const id = academicYearActivate[1];
+      const targetResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}&select=*`, { headers: supabaseHeaders(env) });
+      const targets = await targetResponse.json().catch(() => null) as any;
+      if (!targetResponse.ok) return json({ success: false, error: 'Unable to load academic year.' }, 503, headers);
+      if (!Array.isArray(targets) || !targets.length) return json({ success: false, error: 'Academic year not found.' }, 404, headers);
+      const activation = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
+        body: JSON.stringify({ is_active: true, status: 'ACTIVE', updated_at: new Date().toISOString() }),
+      });
+      const activatedRows = await activation.json().catch(() => null) as any;
+      if (!activation.ok) return json({ success: false, error: 'Unable to activate academic year.' }, 503, headers);
+      const deactivation = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=neq.${encodeURIComponent(id)}&is_active=eq.true`, {
+        method: 'PATCH', headers: supabaseHeaders(env),
+        body: JSON.stringify({ is_active: false, status: 'DRAFT', updated_at: new Date().toISOString() }),
+      });
+      if (!deactivation.ok) return json({ success: false, error: 'Academic year activated, but previous active year could not be updated.' }, 503, headers);
+      const activated = Array.isArray(activatedRows) ? activatedRows[0] : activatedRows;
+      return json({ success: true, data: serializeWorkerAcademicYear(activated) }, 200, headers);
     }
 
     const academicYearDelete = url.pathname.match(/^\/api\/academic-years\/([^/]+)$/);
@@ -712,14 +1063,24 @@ export default {
     if (match) {
       const [, table, id] = match;
       if (!allowedTables.has(table)) return json({ success: false, error: 'Invalid table.' }, 400, headers);
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      if (['auth_otps','password_reset_tokens','user_password_history'].includes(table)) {
+        return json({ success: false, error: 'This system table is not available through generic data access.' }, 403, headers);
+      }
 
       const supabaseUrl = `${env.SUPABASE_URL}/rest/v1/${table}`;
 
       if (request.method === 'GET') {
         const limit = Math.min(Number(url.searchParams.get('limit') || 100), 1000);
         const response = await fetch(`${supabaseUrl}?select=*&limit=${limit}`, { headers: supabaseHeaders(env) });
-        const data = await response.json();
-        return json({ success: response.ok, data }, response.ok ? 200 : 400, headers);
+        const data = await response.json().catch(() => null) as any;
+        if (!response.ok) return json({ success: false, error: 'Unable to read data.' }, 503, headers);
+        const sanitized = table === 'users' && Array.isArray(data)
+          ? data.map(({ password_hash: _passwordHash, ...row }) => row)
+          : data;
+        return json({ success: true, data: sanitized }, 200, headers);
       }
 
       if (request.method === 'POST') {
@@ -729,7 +1090,7 @@ export default {
           headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
           body,
         });
-        const data = await response.json();
+        const data = await response.json().catch(() => null);
         return json({ success: response.ok, data }, response.ok ? 201 : 400, headers);
       }
 
@@ -755,116 +1116,6 @@ export default {
         const data = await response.json().catch(() => []);
         return json({ success: response.ok, data }, response.ok ? 200 : 400, headers);
       }
-    }
-
-    const readRoutes: Record<string, { table: string; key?: string }> = {
-      '/api/academic-years': { table: 'academic_years' },
-      '/api/academic-setup': { table: 'academic_setup' },
-      '/api/clusters': { table: 'clusters' },
-      '/api/users': { table: 'users' },
-      '/api/panchayats': { table: 'panchayats' },
-      '/api/villages': { table: 'villages' },
-      '/api/students': { table: 'students' },
-      '/api/volunteers': { table: 'volunteers' },
-      '/api/modules': { table: 'modules' },
-      '/api/sessions': { table: 'sessions' },
-      '/api/attendance': { table: 'attendance_sessions' },
-      '/api/lesson-plans': { table: 'lesson_plans' },
-      '/api/finance': { table: 'finance_entries' },
-      '/api/finance/reports': { table: 'finance_reports' },
-      '/api/approvals': { table: 'approvals' },
-      '/api/date-change-requests': { table: 'date_change_requests' },
-      '/api/session-reports': { table: 'session_reports' },
-      '/api/session-submissions': { table: 'session_submissions' },
-      '/api/notifications': { table: 'notifications' },
-      '/api/audit-logs': { table: 'audit_logs' },
-      '/api/settings/finance': { table: 'tqi_settings' },
-      '/api/system/maintenance': { table: 'maintenance_settings' },
-    };
-
-    if (request.method === 'GET' && readRoutes[url.pathname]) {
-      const table = readRoutes[url.pathname].table;
-      const limit = Math.min(Number(url.searchParams.get('limit') || 1000), 1000);
-      let supabaseQuery = `${env.SUPABASE_URL}/rest/v1/${table}?select=*&limit=${limit}`;
-      const academicYearId = url.searchParams.get('academicYearId');
-      const clusterId = url.searchParams.get('clusterId');
-      if (academicYearId) supabaseQuery += `&academic_year_id=eq.${encodeURIComponent(academicYearId)}`;
-      if (clusterId && clusterId !== 'all') supabaseQuery += `&cluster_id=eq.${encodeURIComponent(clusterId)}`;
-      const response = await fetch(supabaseQuery, { headers: supabaseHeaders(env) });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to read data.' }, 400, headers);
-
-      const payload: Record<string, unknown> = { success: true, data };
-      if (url.pathname === '/api/users') payload.users = data;
-      if (url.pathname === '/api/clusters') payload.clusters = data;
-      if (url.pathname === '/api/panchayats') payload.panchayats = data;
-      if (url.pathname === '/api/villages') payload.villages = data;
-      if (url.pathname === '/api/students') payload.students = data;
-      if (url.pathname === '/api/volunteers') payload.volunteers = data;
-      if (url.pathname === '/api/modules') payload.modules = data;
-      if (url.pathname === '/api/sessions') payload.sessions = data;
-      if (url.pathname === '/api/attendance') payload.attendanceSessions = data;
-      if (url.pathname === '/api/lesson-plans') payload.lessonPlans = data;
-      if (url.pathname === '/api/finance') payload.financeEntries = data;
-      if (url.pathname === '/api/finance/reports') payload.reports = data;
-      if (url.pathname === '/api/approvals') payload.approvals = data;
-      if (url.pathname === '/api/date-change-requests') payload.dateChangeRequests = data;
-      if (url.pathname === '/api/session-reports') payload.sessionReports = data;
-      if (url.pathname === '/api/session-submissions') payload.sessionSubmissions = data;
-      if (url.pathname === '/api/notifications') payload.notifications = data;
-      if (url.pathname === '/api/audit-logs') payload.auditLogs = data;
-      if (url.pathname === '/api/academic-years') payload.academicYears = data;
-      if (url.pathname === '/api/academic-setup') payload.academicSetup = data;
-      if (url.pathname === '/api/settings/finance') payload.settings = data;
-      if (url.pathname === '/api/system/maintenance') payload.maintenance = data;
-      return json(payload, 200, headers);
-    }
-
-    if (url.pathname === '/api/academic-years' && request.method === 'POST') {
-      const body = await request.json() as any;
-      const name = String(body.name || '').trim();
-      if (!name) return json({ success: false, error: 'Academic year name is required.' }, 400, headers);
-      const payload = {
-        id: `academic-year-${crypto.randomUUID()}`,
-        name,
-        start_date: body.startDate || null,
-        end_date: body.endDate || null,
-        is_active: body.isActive === true,
-        status: body.isActive === true ? 'ACTIVE' : 'DRAFT',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      if (payload.is_active) {
-        await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?is_active=eq.true`, { method: 'PATCH', headers: supabaseHeaders(env), body: JSON.stringify({ is_active: false, status: 'DRAFT' }) });
-      }
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years`, { method: 'POST', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' }, body: JSON.stringify(payload) });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to create academic year.' }, 400, headers);
-      return json({ success: true, data: Array.isArray(data) ? data[0] : data }, 201, headers);
-    }
-
-    const academicYearUpdate = url.pathname.match(/^\/api\/academic-years\/([^/]+)$/);
-    if (academicYearUpdate && request.method === 'PUT') {
-      const body = await request.json() as any;
-      const id = academicYearUpdate[1];
-      const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-      if (body.name !== undefined) updates.name = String(body.name).trim();
-      if (body.startDate !== undefined) updates.start_date = body.startDate || null;
-      if (body.endDate !== undefined) updates.end_date = body.endDate || null;
-      if (body.isActive !== undefined) {
-        updates.is_active = body.isActive === true;
-        updates.status = body.isActive === true ? 'ACTIVE' : 'DRAFT';
-        if (updates.is_active) {
-          await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=neq.${encodeURIComponent(id)}&is_active=eq.true`, {
-            method: 'PATCH', headers: supabaseHeaders(env), body: JSON.stringify({ is_active: false, status: 'DRAFT', updated_at: new Date().toISOString() }),
-          });
-        }
-      }
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/academic_years?id=eq.${encodeURIComponent(id)}`, {
-        method: 'PATCH', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' }, body: JSON.stringify(updates),
-      });
-      const data = await response.json();
-      return json({ success: response.ok, data }, response.ok ? 200 : 400, headers);
     }
 
     if (url.pathname === '/api/clusters' && request.method === 'POST') {
@@ -1028,38 +1279,111 @@ export default {
     }
 
     if (url.pathname === '/api/admin/backups' && request.method === 'GET') {
-      const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      const payload = await verifyJwt(token, env.JWT_SECRET);
-      if (!payload?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
-      if (payload.role !== 'Super Admin') return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups?select=*&order=created_at.desc&limit=200`, { headers: supabaseHeaders(env) });
-      const data = await response.json();
-      return json({ success: response.ok, backups: response.ok ? data : [] }, response.ok ? 200 : 400, headers);
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups?select=id,kind,created_at,created_by,counts,includes_uploads,status&order=created_at.desc&limit=200`, { headers: supabaseHeaders(env) });
+      const data = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: 'Unable to load backups. Apply migration 003 if operational backups are not provisioned.' }, 503, headers);
+      return json({ success: true, backups: data }, 200, headers);
     }
 
     if (url.pathname === '/api/admin/backups' && request.method === 'POST') {
-      const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      const payload = await verifyJwt(token, env.JWT_SECRET);
-      if (!payload?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
-      if (payload.role !== 'Super Admin') return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
-      const id = `tqi-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID().slice(0, 8)}`;
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups`, {
-        method: 'POST', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
-        body: JSON.stringify({ id, kind: 'manual', created_by: payload.email, status: 'READY' }),
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      try {
+        const result = await createWorkerSnapshot(env, 'manual', user.email);
+        const { snapshot: _snapshot, ...backup } = result.backup || {};
+        return json({ success: true, backup: { ...backup, id: result.id, counts: result.counts, status: 'READY' } }, 201, headers);
+      } catch (error) {
+        console.error('Unable to create Supabase backup:', error);
+        return json({ success: false, error: error instanceof Error ? error.message : 'Unable to create backup.' }, 503, headers);
+      }
+    }
+
+    const backupDownload = url.pathname.match(/^\/api\/admin\/backups\/([^/]+)\/download$/);
+    if (backupDownload && request.method === 'GET') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      const backupId = backupDownload[1];
+      if (!/^tqi-[a-zA-Z0-9-]{10,100}$/.test(backupId)) return json({ success: false, error: 'Invalid backup ID.' }, 400, headers);
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups?id=eq.${encodeURIComponent(backupId)}&select=id,kind,created_at,created_by,counts,snapshot,status,includes_uploads&limit=1`, { headers: supabaseHeaders(env) });
+      const rows = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: 'Unable to download backup.' }, 503, headers);
+      if (!Array.isArray(rows) || !rows.length) return json({ success: false, error: 'Backup not found.' }, 404, headers);
+      const backup = rows[0];
+      const exportSnapshot = backup.snapshot && typeof backup.snapshot === 'object' ? { ...backup.snapshot } : {};
+      if (Array.isArray(exportSnapshot.users)) {
+        exportSnapshot.users = exportSnapshot.users.map((row: any) => {
+          const safeUser = { ...row };
+          delete safeUser.password_hash;
+          return safeUser;
+        });
+      }
+      return new Response(JSON.stringify({ ...backup, snapshot: exportSnapshot }), {
+        status: 200,
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${backupId}.json"`,
+          'Cache-Control': 'no-store',
+        },
       });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to create backup record.' }, 400, headers);
-      return json({ success: true, backup: Array.isArray(data) ? data[0] : data }, 201, headers);
+    }
+
+    const backupRestore = url.pathname.match(/^\/api\/admin\/backups\/([^/]+)\/restore$/);
+    if (backupRestore && request.method === 'POST') {
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      const body = await request.json().catch(() => ({})) as any;
+      if (body.confirmation !== 'RESTORE') return json({ success: false, error: 'Type RESTORE to confirm this operation.' }, 400, headers);
+      const backupId = backupRestore[1];
+      if (!/^tqi-[a-zA-Z0-9-]{10,100}$/.test(backupId)) return json({ success: false, error: 'Invalid backup ID.' }, 400, headers);
+      const backupResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups?id=eq.${encodeURIComponent(backupId)}&select=id,snapshot&limit=1`, { headers: supabaseHeaders(env) });
+      const backupRows = await backupResponse.json().catch(() => null) as any;
+      if (!backupResponse.ok) return json({ success: false, error: 'Unable to load the backup snapshot.' }, 503, headers);
+      const snapshot = Array.isArray(backupRows) ? backupRows[0]?.snapshot : null;
+      if (!snapshot || typeof snapshot !== 'object') return json({ success: false, error: 'Backup snapshot is empty or unavailable.' }, 409, headers);
+
+      let safetyBackupId = '';
+      try {
+        const safetyBackup = await createWorkerSnapshot(env, 'pre-reset', user.email);
+        safetyBackupId = safetyBackup.id;
+        let restoredRows = 0;
+        for (const table of workerSnapshotTables) {
+          const records = Array.isArray(snapshot[table]) ? snapshot[table] as any[] : [];
+          for (let offset = 0; offset < records.length; offset += 100) {
+            const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${table}`, {
+              method: 'POST',
+              headers: { ...supabaseHeaders(env), Prefer: 'resolution=merge-duplicates,return=minimal' },
+              body: JSON.stringify(records.slice(offset, offset + 100)),
+            });
+            if (!response.ok) throw new Error(`Restore stopped while applying ${table}. Safety backup: ${safetyBackupId}.`);
+            restoredRows += Math.min(100, records.length - offset);
+          }
+        }
+        return json({
+          success: true,
+          safetyBackupId,
+          restoredRows,
+          message: 'Snapshot rows were merged into the current database. Records created after the snapshot were retained; this operation does not delete rows.',
+        }, 200, headers);
+      } catch (error) {
+        console.error('Supabase backup merge restore failed:', error);
+        return json({ success: false, error: error instanceof Error ? error.message : 'Restore failed.', safetyBackupId: safetyBackupId || null }, 503, headers);
+      }
     }
 
     if (url.pathname === '/api/admin/data-reset/history' && request.method === 'GET') {
-      const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      const payload = await verifyJwt(token, env.JWT_SECRET);
+      const payload = await authenticatedUser(request, env);
       if (!payload?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
-      if (payload.role !== 'Super Admin') return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      if (!isSuperAdmin(payload)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
       const response = await fetch(`${env.SUPABASE_URL}/rest/v1/audit_logs?action=eq.RESET_DATA&select=*&order=created_at.desc&limit=200`, { headers: supabaseHeaders(env) });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to load reset history.' }, 400, headers);
+      const data = await response.json().catch(() => null) as any;
+      if (!response.ok) return json({ success: false, error: 'Unable to load reset history.' }, 503, headers);
       const history = (data as any[]).map((row) => {
         let details: any = {};
         try { details = JSON.parse(row.details || '{}'); } catch { details = {}; }
@@ -1069,29 +1393,16 @@ export default {
     }
 
     if (url.pathname === '/api/admin/supabase-backup' && request.method === 'POST') {
-      const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      const payload = await verifyJwt(token, env.JWT_SECRET);
-      if (!payload?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
-      if (payload.role !== 'Super Admin') return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
-
-      const id = `tqi-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID().slice(0, 8)}`;
-      const snapshotTables = ['academic_years','clusters','users','panchayats','villages','students','volunteers','modules','sessions','attendance_sessions','lesson_plans','session_photos','session_reports','finance_entries','finance_reports','approvals','notifications','audit_logs'];
-      const snapshot: Record<string, unknown[]> = {};
-      const counts: Record<string, number> = {};
-      for (const table of snapshotTables) {
-        const tableResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/${table}?select=*`, { headers: supabaseHeaders(env) });
-        const rows = await tableResponse.json();
-        snapshot[table] = Array.isArray(rows) ? rows : [];
-        counts[table] = snapshot[table].length;
+      const user = await authenticatedUser(request, env);
+      if (!user?.id) return json({ success: false, error: 'Authentication required.' }, 401, headers);
+      if (!isSuperAdmin(user)) return json({ success: false, error: 'Super Admin access required.' }, 403, headers);
+      try {
+        const result = await createWorkerSnapshot(env, 'manual', user.email);
+        return json({ success: true, snapshotId: result.id, snapshot: workerSnapshotTables, counts: result.counts }, 201, headers);
+      } catch (error) {
+        console.error('Unable to create Supabase snapshot:', error);
+        return json({ success: false, error: error instanceof Error ? error.message : 'Unable to create snapshot backup.' }, 503, headers);
       }
-      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/operational_backups`, {
-        method: 'POST', headers: { ...supabaseHeaders(env), Prefer: 'return=representation' },
-        body: JSON.stringify({ id, kind: 'manual', created_by: payload.email, counts, snapshot, status: 'READY' }),
-      });
-      const data = await response.json();
-      if (!response.ok) return json({ success: false, error: 'Unable to create snapshot backup record.' }, 400, headers);
-
-      return json({ success: true, snapshotId: id, snapshot: snapshotTables }, 201, headers);
     }
 
     return json({ success: false, error: 'Method not allowed.' }, 405, headers);

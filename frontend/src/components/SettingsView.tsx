@@ -183,7 +183,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const response = await fetch(apiUrl(`/api/admin/backups/${encodeURIComponent(backup.id)}/download`), { headers: { Authorization: `Bearer ${authToken}` } });
       if (!response.ok) throw new Error('Unable to download this backup.');
       const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a'); link.href = url; link.download = `${backup.id}.zip`; link.click(); URL.revokeObjectURL(url);
+      const link = document.createElement('a'); link.href = url; link.download = `${backup.id}.json`; link.click(); URL.revokeObjectURL(url);
     } catch (error) { setBackupError(error instanceof Error ? error.message : 'Unable to download backup.'); }
   };
 
@@ -196,7 +196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data?.success) throw new Error(data?.error || 'Unable to restore backup.');
-      setBackupMessage(`Backup ${restoreTarget.id} restored. A safety backup (${data.safetyBackupId}) was created first.`);
+      setBackupMessage(`${data.message || `Backup ${restoreTarget.id} merged.`} Safety backup: ${data.safetyBackupId}.`);
       setRestoreTarget(null); setRestoreConfirmation(''); onBackupRestored?.(); await loadBackups();
     } catch (error) { setBackupError(error instanceof Error ? error.message : 'Unable to restore backup.'); }
     finally { setBackupBusy(false); }

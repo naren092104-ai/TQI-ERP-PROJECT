@@ -71,11 +71,15 @@ test('OTP login sends a code, verifies it, and continues through existing sessio
   }));
 
   await page.goto('/');
-  await page.getByRole('tab', { name: 'OTP code' }).click();
+  await expect(page.getByRole('tab', { name: 'Password Login' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'OTP Login' })).toBeVisible();
+  await page.getByRole('tab', { name: 'OTP Login' }).click();
   await page.locator('#login-email').fill('user@example.org');
-  await page.getByRole('button', { name: 'Send 4-digit code' }).click();
-  await expect(page.getByRole('status')).toContainText('4-digit sign-in code');
-    await page.getByLabel('4-digit verification code').fill('1234');
+  await page.getByRole('button', { name: 'Send OTP' }).click();
+  await expect(page.getByRole('status')).toContainText('6-digit sign-in code');
+  await expect(page.getByRole('status')).toContainText('10 minutes');
+  await expect(page.getByRole('button', { name: /Resend in/ })).toBeDisabled();
+  await page.getByLabel('6-digit verification code').fill('123456');
   await page.getByRole('button', { name: 'Sign in' }).click();
 
   await expect(page.getByText('Sign Out', { exact: true })).toBeVisible();
