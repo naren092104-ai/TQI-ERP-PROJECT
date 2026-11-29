@@ -24,6 +24,14 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
   headers: { 'Content-Type': 'application/json', ...headers },
 });
 
+const generateFourDigitOtp = () => {
+  let value: number;
+  do {
+    value = crypto.getRandomValues(new Uint32Array(1))[0];
+  } while (value >= 4_294_960_000);
+  return String(value % 10_000).padStart(4, '0');
+};
+
 const supabaseHeaders = (env: Env) => ({
   apikey: env.SUPABASE_SERVICE_ROLE_KEY,
   Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
@@ -212,10 +220,18 @@ export default {
       const otp = String(body.otp || '').trim();
       const userResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/users?email=eq.${encodeURIComponent(email)}&select=*`, { headers: supabaseHeaders(env) });
       const users = await userResponse.json() as any[];
-      const otpResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&order=created_at.desc&limit=1`, { headers: supabaseHeaders(env) });
+      const otpResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null&attempts=lt.5&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&order=created_at.desc&limit=1`, { headers: supabaseHeaders(env) });
       const otpRows = await otpResponse.json() as any[];
       const user = users[0];
       if (!user || !otpRows[0] || !(await bcrypt.compare(otp, otpRows[0].otp_hash))) {
+        if (otpRows[0]) {
+          const attempts = Number(otpRows[0].attempts || 0) + 1;
+          await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?id=eq.${encodeURIComponent(otpRows[0].id)}`, {
+            method: 'PATCH',
+            headers: supabaseHeaders(env),
+            body: JSON.stringify({ attempts, ...(attempts >= 5 ? { used_at: new Date().toISOString() } : {}) }),
+          });
+        }
         return json({ success: false, error: 'Invalid or expired verification code.' }, 401, headers);
       }
       await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?id=eq.${otpRows[0].id}`, {
@@ -300,15 +316,61 @@ export default {
       const users = await userResponse.json() as any[];
       if (!users.length) return json(generic, 200, headers);
 
-      const otp = String(Math.floor(Math.random() * 1000000)).padStart(6, '0');
+      const user = users[0];
+      const isSuperAdmin = ['super admin', 'super_admin'].includes(String(user.role || '').trim().toLowerCase());
+      if (!isSuperAdmin && String(user.status || '').trim().toLowerCase() !== 'active') return json(generic, 200, headers);
+
+      const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      const recentResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&created_at=gte.${encodeURIComponent(cutoff)}&select=created_at&order=created_at.desc&limit=5`, {
+        headers: supabaseHeaders(env),
+      });
+      if (!recentResponse.ok) return json({ success: false, error: 'Unable to request a verification code. Please try again.' }, 503, headers);
+      const recentRows = await recentResponse.json() as any[];
+      const latestRequest = recentRows[0]?.created_at ? new Date(recentRows[0].created_at).getTime() : 0;
+      if (recentRows.length >= 5 || (latestRequest && Date.now() - latestRequest < 60_000)) return json(generic, 200, headers);
+
+      const otp = generateFourDigitOtp();
       const otpHash = await bcrypt.hash(otp, 12);
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
+        method: 'PATCH',
+        headers: supabaseHeaders(env),
+        body: JSON.stringify({ used_at: new Date().toISOString() }),
+      });
       const otpResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps`, {
         method: 'POST',
         headers: { ...supabaseHeaders(env), Prefer: 'return=minimal' },
         body: JSON.stringify({ email, otp_hash: otpHash, expires_at: expiresAt, attempts: 0 }),
       });
       if (!otpResponse.ok) return json({ success: false, error: 'Unable to create verification code.' }, 503, headers);
+
+      const backendApiUrl = (env.BACKEND_API_URL || 'https://tqi.autorevives.com/api').replace(/\/+$/, '');
+      try {
+        const emailResponse = await fetch(`${backendApiUrl}/internal/login-otp-email`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${env.JWT_SECRET}`,
+          },
+          body: JSON.stringify({ recipient: email, name: user.name || 'TQI user', otp }),
+        });
+        const emailResult = await emailResponse.json().catch(() => null) as any;
+        if (!emailResponse.ok || emailResult?.success !== true || emailResult?.emailSent !== true) {
+          await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
+            method: 'PATCH',
+            headers: supabaseHeaders(env),
+            body: JSON.stringify({ used_at: new Date().toISOString() }),
+          });
+          return json({ success: false, error: 'Unable to send verification code. Please try again.' }, 503, headers);
+        }
+      } catch {
+        await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
+          method: 'PATCH',
+          headers: supabaseHeaders(env),
+          body: JSON.stringify({ used_at: new Date().toISOString() }),
+        }).catch(() => undefined);
+        return json({ success: false, error: 'Unable to send verification code. Please try again.' }, 503, headers);
+      }
 
       return json(generic, 200, headers);
     }

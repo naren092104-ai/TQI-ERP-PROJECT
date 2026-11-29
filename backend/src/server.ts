@@ -1223,7 +1223,7 @@ app.post('/api/auth/request-otp', authRateLimit('request-otp', 5, 15 * 60 * 1000
 
     let otpConnection: any;
     let otpId: number;
-    const otp = String(randomInt(0, 1000000)).padStart(6, '0');
+    const otp = String(randomInt(0, 10000)).padStart(4, '0');
     const otpHash = await bcrypt.hash(otp, 10);
     const expiryMinutes = 5;
     try {
@@ -1270,6 +1270,29 @@ app.post('/api/auth/request-otp', authRateLimit('request-otp', 5, 15 * 60 * 1000
   } catch (error: any) {
     console.error('[AUTH OTP] Request failed (code:', error?.code || 'unknown', ').');
     res.status(500).json({ success: false, error: 'Unable to send verification code. Please try again.' });
+  }
+});
+
+app.post('/api/internal/login-otp-email', authRateLimit('login-otp-email', 30, 15 * 60 * 1000), async (req: Request, res: Response) => {
+  if (req.headers.authorization !== `Bearer ${JWT_SECRET}`) {
+    res.status(401).json({ success: false, error: 'Authentication required.' });
+    return;
+  }
+
+  const recipient = String(req.body.recipient || '').trim().toLowerCase();
+  const name = String(req.body.name || 'TQI user').trim().slice(0, 120) || 'TQI user';
+  const otp = String(req.body.otp || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || !/^\d{4}$/.test(otp)) {
+    res.status(400).json({ success: false, error: 'A valid recipient and four-digit code are required.' });
+    return;
+  }
+
+  try {
+    await sendLoginOtp({ recipient, name, otp, projectRoot: PROJECT_ROOT, expiryMinutes: 5 });
+    res.json({ success: true, emailSent: true });
+  } catch (error: any) {
+    console.error('[AUTH OTP] Worker email delivery failed (code:', error?.code || 'unknown', ').');
+    res.status(503).json({ success: false, emailSent: false, error: 'Unable to send verification code.' });
   }
 });
 

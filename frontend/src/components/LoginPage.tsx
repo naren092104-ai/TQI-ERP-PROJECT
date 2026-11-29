@@ -214,7 +214,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
     if (!cleanId) { setErrorMessage('Please enter your work email.'); return; }
     if (activeMethod === 'password' && !cleanPass) { setErrorMessage('Please enter your account password.'); return; }
-    if (activeMethod === 'otp' && otpRequested && !otp.trim()) { setErrorMessage('Please enter the 6-digit verification code.'); return; }
+    if (activeMethod === 'otp' && otpRequested && !/^\d{4}$/.test(otp)) { setErrorMessage('Please enter the 4-digit verification code.'); return; }
 
     setIsLoading(true);
     try {
@@ -244,6 +244,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
       if (!passwordOnlyLogin && !otpRequested) {
         setOtpRequested(true);
+        setOtp('');
         setIsLoading(false);
         return;
       }
@@ -440,7 +441,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               type="button"
               className="tqi-login-method-btn"
               data-active={activeMethod === 'password'}
-              onClick={() => { setActiveMethod('password'); setOtpRequested(false); setErrorMessage(null); }}
+              onClick={() => { setActiveMethod('password'); setOtpRequested(false); setOtp(''); setErrorMessage(null); }}
               role="tab"
               aria-selected={activeMethod === 'password'}
             >
@@ -460,7 +461,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
           <form onSubmit={handleSubmit} autoComplete="off">
             <div style={{ marginBottom: '0.85rem' }}>
-              <label className="tqi-login-label" htmlFor="login-email">Work email</label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <label className="tqi-login-label" htmlFor="login-email">Work email</label>
+                {activeMethod === 'otp' && otpRequested && (
+                  <button
+                    type="button"
+                    className="tqi-login-link"
+                    onClick={() => { setOtpRequested(false); setOtp(''); setErrorMessage(null); }}
+                  >
+                    Change email
+                  </button>
+                )}
+              </div>
               <div className="tqi-login-input-wrap">
                 <Mail size={16} weight="light" className="tqi-login-input-icon" />
                 <input
@@ -469,7 +481,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   required
                   autoComplete="off"
                   value={identifier}
-                  onChange={(e) => { setIdentifier(e.target.value); setErrorMessage(null); }}
+                  onChange={(e) => { setIdentifier(e.target.value); setOtpRequested(false); setOtp(''); setErrorMessage(null); }}
+                  readOnly={activeMethod === 'otp' && otpRequested}
                   placeholder="name@college.org"
                   className="tqi-login-input"
                 />
@@ -512,31 +525,41 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               </div>
             ) : (
               <div style={{ marginBottom: '0.85rem' }}>
+                {otpRequested && (
+                  <div className="tqi-login-otp-success" role="status">
+                    <CheckCircle2 size={17} weight="fill" />
+                    <span>If your account is registered, a 4-digit sign-in code has been sent to your inbox. It expires in 5 minutes.</span>
+                  </div>
+                )}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <label className="tqi-login-label" style={{ marginBottom: 0 }}>Verification code</label>
+                  <label className="tqi-login-label" htmlFor="login-otp" style={{ marginBottom: 0 }}>4-digit verification code</label>
                   {otpRequested && (
                     <button
                       type="button"
                       onClick={() => void handleLoginOtpResend()}
                       disabled={isLoading}
-                      style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--cobalt)' }}
+                      className="tqi-login-link"
                     >
-                      Resend code
+                      {isLoading ? 'Sending…' : 'Resend code'}
                     </button>
                   )}
                 </div>
                 <input
+                  id="login-otp"
                   type="text"
                   inputMode="numeric"
-                  maxLength={6}
+                  autoComplete="one-time-code"
+                  maxLength={4}
+                  pattern="\d{4}"
+                  aria-label="4-digit verification code"
+                  disabled={!otpRequested || isLoading}
                   value={otp}
-                  onChange={(e) => { setOtp(e.target.value.replace(/\D/g, '')); setErrorMessage(null); }}
-                  placeholder="000000"
-                  className="tqi-login-input tqi-num"
-                  style={{ marginTop: '0.4rem', textAlign: 'center', letterSpacing: '0.45em', fontWeight: 700, fontSize: '1rem', paddingLeft: '0.875rem', paddingRight: '0.875rem' }}
+                  onChange={(e) => { setOtp(e.target.value.replace(/\D/g, '').slice(0, 4)); setErrorMessage(null); }}
+                  placeholder="••••"
+                  className="tqi-login-input tqi-num tqi-login-otp-input"
                 />
-                <span style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', marginTop: '0.3rem', display: 'block' }}>
-                  {otpRequested ? 'If your account is registered, check your inbox. The code expires in 5 minutes.' : 'Tap "Send code" to receive a 6-digit OTP.'}
+                <span className="tqi-login-otp-help">
+                  {otpRequested ? `Enter the code sent to ${identifier.trim()}.` : 'Enter your email first, then we’ll send a secure sign-in code.'}
                 </span>
               </div>
             )}
@@ -559,11 +582,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               {isLoading ? (
                 <>
                   <TqiLoadingMark />
-                  <span>Signing you in…</span>
+                  <span>{activeMethod === 'otp' && !otpRequested ? 'Sending code…' : 'Signing you in…'}</span>
                 </>
               ) : (
                 <>
-                  <span>{activeMethod === 'otp' && !otpRequested ? 'Send code' : 'Sign in'}</span>
+                  <span>{activeMethod === 'otp' && !otpRequested ? 'Send 4-digit code' : 'Sign in'}</span>
                   <ArrowRight size={16} weight="light" />
                 </>
               )}
