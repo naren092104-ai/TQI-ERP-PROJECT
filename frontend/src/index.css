@@ -3057,6 +3057,225 @@ kbd.tqi-kbd {
   line-height: 1.5;
 }
 
+/* Three-step secure OTP flow */
+.tqi-login-shell {
+  background:
+    radial-gradient(ellipse at 12% 0%, color-mix(in srgb, #438cff 18%, transparent), transparent 34rem),
+    radial-gradient(ellipse at 96% 100%, color-mix(in srgb, #344de0 12%, transparent), transparent 30rem),
+    var(--background);
+}
+.tqi-login-card {
+  border-color: color-mix(in srgb, var(--cobalt) 9%, var(--border));
+  border-radius: 24px;
+  box-shadow: 0 28px 80px -44px rgba(13, 30, 82, 0.38), 0 8px 26px rgba(17, 40, 100, 0.07);
+}
+.tqi-login-method {
+  border-radius: 13px;
+  padding: 5px;
+  gap: 5px;
+}
+.tqi-login-method-btn { height: 40px; border-radius: 10px; }
+.tqi-login-method-btn[data-active="true"] {
+  color: #1737b7;
+  background: #fff;
+  box-shadow: 0 3px 10px rgba(15, 35, 91, 0.1), 0 0 0 1px color-mix(in srgb, var(--cobalt) 14%, transparent);
+}
+.dark .tqi-login-method-btn[data-active="true"] { color: #fff; background: var(--login-field-active); }
+.tqi-otp-step {
+  animation: tqi-otp-step-in 260ms cubic-bezier(.2,.8,.2,1) both;
+}
+@keyframes tqi-otp-step-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tqi-otp-title {
+  margin: 0.95rem 0 0;
+  color: var(--login-ink);
+  font-size: 1.45rem;
+  line-height: 1.15;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+}
+.tqi-otp-description {
+  margin: 0.45rem 0 1.2rem;
+  color: var(--login-muted);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+.tqi-otp-step-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  margin: 0.1rem auto 1.1rem;
+  color: #7a879d;
+  font-size: 0.69rem;
+  font-weight: 700;
+}
+.tqi-otp-step-indicator > span {
+  width: 25px;
+  height: 25px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: #edf1f8;
+  color: #66748c;
+}
+.tqi-otp-step-indicator > span[data-active="true"] {
+  color: #fff;
+  background: linear-gradient(145deg, #368bff, #1740dd);
+  box-shadow: 0 4px 11px rgba(39, 93, 231, 0.28);
+}
+.tqi-otp-step-indicator > span[data-complete="true"] { color: #079455; background: #e7f8ef; }
+.tqi-otp-step-indicator > i { width: clamp(24px, 8vw, 58px); height: 1px; background: #dce5f4; }
+.tqi-otp-submit {
+  margin-top: 1.1rem;
+  min-height: 49px;
+  border-radius: 12px;
+  background: linear-gradient(105deg, #2784ff 0%, #1641db 70%, #1833bc 100%);
+  border-color: #2857e7;
+  box-shadow: 0 9px 22px -11px rgba(32, 82, 220, 0.78);
+}
+.tqi-otp-submit:hover:not(:disabled) {
+  background: linear-gradient(105deg, #1676f7 0%, #1139cf 70%, #132da9 100%);
+  border-color: #1740d6;
+}
+.tqi-otp-security-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0.8rem 0 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: 10px;
+  color: #566984;
+  background: color-mix(in srgb, #eaf1ff 75%, var(--card));
+  font-size: 0.68rem;
+}
+.dark .tqi-otp-security-note { color: var(--login-muted); background: color-mix(in srgb, var(--card) 75%, #2545aa); }
+.tqi-otp-success-icon {
+  width: 72px;
+  height: 72px;
+  display: grid;
+  place-items: center;
+  margin: 0 auto 0.75rem;
+  color: #fff;
+  border-radius: 24px;
+  background: linear-gradient(145deg, #24c787, #07965e);
+  box-shadow: 0 12px 30px -12px rgba(10, 161, 99, 0.6);
+  animation: tqi-otp-success-pop 430ms cubic-bezier(.2,1.35,.4,1) both;
+}
+@keyframes tqi-otp-success-pop {
+  from { opacity: 0; transform: scale(.72); }
+  to { opacity: 1; transform: scale(1); }
+}
+.tqi-otp-address {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 0.85rem;
+  padding: 0.55rem 0.85rem;
+  color: #20345f;
+  background: #edf3ff;
+  border: 1px solid #e1eaff;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.dark .tqi-otp-address { color: var(--login-ink); background: color-mix(in srgb, var(--card) 78%, #354e9a); border-color: var(--border); }
+.tqi-otp-expiry-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  color: var(--login-muted);
+  font-size: 0.75rem;
+}
+.tqi-otp-expiry-note strong { color: #1744cb; }
+.dark .tqi-otp-expiry-note strong { color: var(--cobalt); }
+.tqi-otp-resend, .tqi-otp-back {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 42px;
+  margin: 0.45rem auto 0;
+  border-radius: 10px;
+}
+.tqi-otp-resend:disabled { color: var(--login-muted); background: transparent; opacity: 0.8; }
+.tqi-otp-back { min-height: 34px; margin-top: 0.1rem; color: var(--login-muted); }
+.tqi-otp-verify-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 1.1rem;
+}
+.tqi-otp-verify-heading .tqi-login-label { margin-bottom: 0; }
+.tqi-otp-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: #1744cb;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.tqi-otp-countdown.is-expiring, .tqi-otp-expired { color: #c43f45; }
+.tqi-otp-digit-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(0.35rem, 2.4vw, 0.65rem);
+  margin-top: 0.65rem;
+}
+.tqi-otp-digit {
+  width: 100%;
+  min-width: 0;
+  height: 58px;
+  padding: 0;
+  border: 1px solid #d5deef;
+  border-radius: 12px;
+  outline: none;
+  color: #121d3c;
+  background: #fff;
+  text-align: center;
+  font-family: var(--font-sans);
+  font-size: 1.35rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 6px rgba(20, 42, 90, 0.04);
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+.tqi-otp-digit:focus {
+  border-color: #347bfa;
+  box-shadow: 0 0 0 4px rgba(49, 117, 244, 0.14);
+  transform: translateY(-1px);
+}
+.tqi-otp-digit:disabled { opacity: 0.65; background: var(--background); }
+.dark .tqi-otp-digit { color: var(--login-ink); background: var(--login-field); border-color: var(--login-border); }
+.tqi-otp-expired { margin: 0.6rem 0 0; font-size: 0.75rem; }
+.tqi-login-error-reference {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.65rem;
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 380px) {
+  .tqi-otp-digit-row { gap: 0.3rem; }
+  .tqi-otp-digit { height: 50px; border-radius: 9px; font-size: 1.15rem; }
+  .tqi-otp-countdown { font-size: 0.64rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tqi-otp-step, .tqi-otp-success-icon { animation: none; }
+  .tqi-otp-digit, .tqi-login-primary { transition: none; }
+}
+
 /* ---- Role quick pills ---- */
 .tqi-login-roles {
   display: grid;

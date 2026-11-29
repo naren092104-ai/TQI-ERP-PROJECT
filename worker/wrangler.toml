@@ -6,3 +6,7 @@ compatibility_date = "2026-11-26"
 SUPABASE_URL = "https://aqadjaawhkuedrcqhkmc.supabase.co"
 CORS_ORIGINS = "https://tqi-erp-project.pages.dev"
 BACKEND_API_URL = "https://tqi.autorevives.com/api"
+OTP_FROM_EMAIL = "no-reply@autorevives.com"
+
+[[send_email]]
+name = "EMAIL"

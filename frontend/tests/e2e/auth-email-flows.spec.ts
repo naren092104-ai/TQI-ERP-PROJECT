@@ -47,7 +47,7 @@ test('OTP login sends a code, verifies it, and continues through existing sessio
   });
   await page.route('**/api/auth/request-otp', async (route) => {
     requests.push('request-otp');
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, otpRequired: true }) });
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, otpRequired: true, expiresInSeconds: 600 }) });
   });
   await page.route('**/api/auth/login', async (route) => {
     requests.push('login-otp');
@@ -74,14 +74,56 @@ test('OTP login sends a code, verifies it, and continues through existing sessio
   await expect(page.getByRole('tab', { name: 'Password Login' })).toBeVisible();
   await expect(page.getByRole('tab', { name: 'OTP Login' })).toBeVisible();
   await page.getByRole('tab', { name: 'OTP Login' }).click();
+  await expect(page.getByRole('heading', { name: 'Welcome to TQI ERP' })).toBeVisible();
+  await expect(page.getByLabel('OTP digit 1')).toHaveCount(0);
   await page.locator('#login-email').fill('user@example.org');
   await page.getByRole('button', { name: 'Send OTP' }).click();
-  await expect(page.getByRole('status')).toContainText('6-digit sign-in code');
-  await expect(page.getByRole('status')).toContainText('10 minutes');
-  await expect(page.getByRole('button', { name: /Resend in/ })).toBeDisabled();
-  await page.getByLabel('6-digit verification code').fill('123456');
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'OTP Sent Successfully!' })).toBeVisible();
+  await expect(page.getByRole('status')).toContainText('registered email');
+  await expect(page.getByText('Valid for 10:00')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Resend OTP in/ })).toBeDisabled();
+  await expect(page.getByLabel('OTP digit 1')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Continue to Verify OTP' }).click();
+  await expect(page.getByRole('heading', { name: 'Verify OTP' })).toBeVisible();
+  await expect(page.getByRole('timer')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: /OTP digit/ })).toHaveCount(6);
+  for (const [index, digit] of '123456'.split('').entries()) {
+    await page.getByLabel(`OTP digit ${index + 1}`).fill(digit);
+  }
+  await page.getByRole('button', { name: 'Verify & Sign In' }).click();
 
   await expect(page.getByText('Sign Out', { exact: true })).toBeVisible();
   expect(requests).toEqual(['request-otp', 'login-otp']);
+});
+
+test('OTP email failure stays on the email step and does not claim delivery', async ({ page }) => {
+  await page.route('**/api/auth/request-otp', async (route) => route.fulfill({
+    status: 503,
+    contentType: 'application/json',
+    body: JSON.stringify({ success: false, code: 'OTP_EMAIL_UNAVAILABLE', requestId: 'request-safe-id', error: 'The sign-in email sender is not verified yet. Please contact the administrator.' }),
+  }));
+
+  await page.goto('/');
+  await page.getByRole('tab', { name: 'OTP Login' }).click();
+  await page.locator('#login-email').fill('user@example.org');
+  await page.getByRole('button', { name: 'Send OTP' }).click();
+  await expect(page.getByRole('alert')).toContainText('sender is not verified');
+  await expect(page.getByRole('heading', { name: 'Welcome to TQI ERP' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'OTP Sent Successfully!' })).toHaveCount(0);
+  await expect(page.getByLabel('OTP digit 1')).toHaveCount(0);
+});
+
+test('expired OTP disables verification and requires a newly sent code', async ({ page }) => {
+  await page.route('**/api/auth/request-otp', async (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ success: true, otpRequired: true, expiresInSeconds: 1 }),
+  }));
+  await page.goto('/');
+  await page.getByRole('tab', { name: 'OTP Login' }).click();
+  await page.locator('#login-email').fill('user@example.org');
+  await page.getByRole('button', { name: 'Send OTP' }).click();
+  await page.getByRole('button', { name: 'Continue to Verify OTP' }).click();
+  await expect(page.getByRole('alert')).toContainText('code expired');
+  await expect(page.getByRole('button', { name: 'Verify & Sign In' })).toBeDisabled();
 });

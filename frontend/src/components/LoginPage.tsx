@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { UserRole } from '../types';
 import { apiUrl } from '../utils/api';
 import { TqiLogo } from './TqiLogo';
@@ -11,6 +11,9 @@ import {
   EyeOff,
   KeyRound,
   ArrowRight,
+  Clock,
+  RefreshCw,
+  ShieldCheck,
   AlertCircle,
   CheckCircle2,
   X,
@@ -72,14 +75,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState('');
-  const [otpRequested, setOtpRequested] = useState(false);
+  const [otpStep, setOtpStep] = useState<'email' | 'sent' | 'verify'>('email');
   const [otpResendCooldown, setOtpResendCooldown] = useState(0);
+  const [otpExpiresIn, setOtpExpiresIn] = useState(0);
+  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const [activeMethod, setActiveMethod] = useState<'password' | 'otp'>('password');
   const [showPassword, setShowPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorRequestId, setErrorRequestId] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [pendingSession, setPendingSession] = useState<AuthSession | null>(null);
   const [newPassword, setNewPassword] = useState('');
@@ -96,10 +102,19 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [resetToken] = useState(() => new URLSearchParams(window.location.search).get('token') || '');
 
   useEffect(() => {
-    if (otpResendCooldown <= 0) return;
-    const timer = window.setTimeout(() => setOtpResendCooldown((seconds) => Math.max(0, seconds - 1)), 1000);
-    return () => window.clearTimeout(timer);
-  }, [otpResendCooldown]);
+    if (activeMethod !== 'otp' || otpStep === 'email') return;
+    const timer = window.setInterval(() => {
+      setOtpResendCooldown((seconds) => Math.max(0, seconds - 1));
+      setOtpExpiresIn((seconds) => Math.max(0, seconds - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeMethod, otpStep]);
+
+  useEffect(() => {
+    if (activeMethod === 'otp' && otpStep === 'verify' && otpExpiresIn > 0) {
+      otpInputRefs.current[0]?.focus();
+    }
+  }, [activeMethod, otpStep, otpExpiresIn > 0]);
 
   const openForgot = () => {
     setForgotEmail(identifier);
@@ -189,9 +204,42 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     }
   };
 
+  const updateOtpDigit = (index: number, rawValue: string) => {
+    const digit = rawValue.replace(/\D/g, '').slice(-1);
+    const digits = otp.padEnd(6, ' ').split('');
+    digits[index] = digit || ' ';
+    setOtp(digits.join(''));
+    setErrorMessage(null);
+    if (digit && index < 5) otpInputRefs.current[index + 1]?.focus();
+  };
+
+  const pasteOtp = (event: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = event.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
+    if (!pasted) return;
+    event.preventDefault();
+    setOtp(pasted.padEnd(6, ' '));
+    setErrorMessage(null);
+    otpInputRefs.current[Math.min(pasted.length, 5)]?.focus();
+  };
+
+  const navigateOtpInput = (event: React.KeyboardEvent<HTMLInputElement>, index: number) => {
+    if (event.key === 'ArrowLeft' && index > 0) {
+      event.preventDefault();
+      otpInputRefs.current[index - 1]?.focus();
+    } else if (event.key === 'ArrowRight' && index < 5) {
+      event.preventDefault();
+      otpInputRefs.current[index + 1]?.focus();
+    } else if (event.key === 'Backspace' && (!otp[index] || otp[index] === ' ') && index > 0) {
+      event.preventDefault();
+      updateOtpDigit(index - 1, '');
+      otpInputRefs.current[index - 1]?.focus();
+    }
+  };
+
   const handleLoginOtpResend = async () => {
     setIsLoading(true);
     setErrorMessage(null);
+    setErrorRequestId('');
     try {
       const response = await fetch(apiUrl('/api/auth/request-otp'), {
         method: 'POST',
@@ -201,11 +249,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data?.success) {
         setErrorMessage(data?.error || 'Unable to request a verification code. Please wait and try again.');
+        setErrorRequestId(String(data?.requestId || ''));
+        if (data?.code === 'OTP_RESEND_COOLDOWN' && Number(data.retryAfterSeconds) > 0) {
+          setOtpResendCooldown(Number(data.retryAfterSeconds));
+        }
         return;
       }
       setOtp('');
-      setOtpRequested(true);
+      setOtpStep('sent');
       setOtpResendCooldown(60);
+      setOtpExpiresIn(Number(data.expiresInSeconds) || 600);
     } catch {
       setErrorMessage('Unable to reach the authentication server. Please check your connection and try again.');
     } finally {
@@ -216,25 +269,35 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    setErrorRequestId('');
 
     const cleanId = identifier.trim();
     const cleanPass = password.trim();
 
     if (!cleanId) { setErrorMessage('Please enter your work email.'); return; }
     if (activeMethod === 'password' && !cleanPass) { setErrorMessage('Please enter your account password.'); return; }
-    if (activeMethod === 'otp' && otpRequested && !/^\d{6}$/.test(otp)) { setErrorMessage('Please enter the 6-digit verification code.'); return; }
+    if (activeMethod === 'otp' && otpStep === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanId)) {
+      setErrorMessage('Please enter a valid work email address.');
+      return;
+    }
+    if (activeMethod === 'otp' && otpStep === 'verify' && otpExpiresIn <= 0) {
+      setErrorMessage('This verification code has expired. Request a new code to continue.');
+      return;
+    }
+    if (activeMethod === 'otp' && otpStep === 'verify' && !/^\d{6}$/.test(otp)) { setErrorMessage('Please enter the 6-digit verification code.'); return; }
+    if (activeMethod === 'otp' && otpStep === 'sent') return;
 
     setIsLoading(true);
     try {
       const passwordOnlyLogin = activeMethod === 'password';
-      const endpoint = passwordOnlyLogin ? '/api/auth/login' : (otpRequested ? '/api/auth/login' : '/api/auth/request-otp');
+      const endpoint = passwordOnlyLogin ? '/api/auth/login' : (otpStep === 'verify' ? '/api/auth/login' : '/api/auth/request-otp');
       const response = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: cleanId,
           ...(passwordOnlyLogin ? { password: cleanPass } : {}),
-          ...(!passwordOnlyLogin && otpRequested ? { otp: otp.trim() } : {})
+          ...(!passwordOnlyLogin && otpStep === 'verify' ? { otp: otp.trim() } : {})
         }),
       });
 
@@ -246,14 +309,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       }
       if (!response.ok || !data?.success) {
         setErrorMessage(data?.error || 'Invalid email or password. Please try again.');
+        setErrorRequestId(String(data?.requestId || ''));
         setIsLoading(false);
         return;
       }
 
-      if (!passwordOnlyLogin && !otpRequested) {
-        setOtpRequested(true);
+      if (!passwordOnlyLogin && otpStep === 'email') {
+        setOtpStep('sent');
         setOtp('');
         setOtpResendCooldown(60);
+        setOtpExpiresIn(Number(data.expiresInSeconds) || 600);
         setIsLoading(false);
         return;
       }
@@ -434,10 +499,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
         <MobileBrandStrip />
         <div className="tqi-login-card tqi-rise">
           <CardBrandMark />
-          <h1 className="tqi-login-h1">Welcome back</h1>
-          <p className="tqi-login-sub2">Sign in to your Talent Quest workspace.</p>
+          {activeMethod === 'password' ? (
+            <>
+              <h1 className="tqi-login-h1">Welcome back</h1>
+              <p className="tqi-login-sub2">Sign in to your Talent Quest workspace.</p>
+            </>
+          ) : null}
 
-          {errorMessage && (
+          {activeMethod === 'password' && errorMessage && (
             <div className="tqi-alert tqi-alert-error" style={{ marginTop: '1rem', marginBottom: 0 }}>
               <AlertCircle size={14} weight="light" className="shrink-0" />
               <span>{errorMessage}</span>
@@ -450,7 +519,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               type="button"
               className="tqi-login-method-btn"
               data-active={activeMethod === 'password'}
-              onClick={() => { setActiveMethod('password'); setOtpRequested(false); setOtp(''); setOtpResendCooldown(0); setErrorMessage(null); }}
+              onClick={() => { setActiveMethod('password'); setOtpStep('email'); setOtp(''); setOtpResendCooldown(0); setOtpExpiresIn(0); setErrorMessage(null); }}
               role="tab"
               aria-selected={activeMethod === 'password'}
             >
@@ -460,7 +529,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               type="button"
               className="tqi-login-method-btn"
               data-active={activeMethod === 'otp'}
-              onClick={() => { setActiveMethod('otp'); setErrorMessage(null); }}
+              onClick={() => { setActiveMethod('otp'); setOtpStep('email'); setOtp(''); setOtpExpiresIn(0); setOtpResendCooldown(0); setErrorMessage(null); }}
               role="tab"
               aria-selected={activeMethod === 'otp'}
             >
@@ -468,19 +537,114 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} autoComplete="off">
+          {activeMethod === 'otp' ? (
+            <>
+              {errorMessage && (
+                <div className="tqi-alert tqi-alert-error" style={{ marginTop: '1rem', marginBottom: 0 }} role="alert">
+                  <AlertCircle size={14} weight="light" className="shrink-0" />
+                  <span>
+                    {errorMessage}
+                    {errorRequestId && <small className="tqi-login-error-reference">Reference: {errorRequestId}</small>}
+                  </span>
+                </div>
+              )}
+
+              {otpStep === 'email' && (
+                <form onSubmit={handleSubmit} autoComplete="off" className="tqi-otp-step tqi-otp-step-email">
+                  <div className="tqi-otp-step-indicator"><span data-active="true">1</span><i /><span>2</span><i /><span>3</span></div>
+                  <h2 className="tqi-otp-title">Welcome to TQI ERP</h2>
+                  <p className="tqi-otp-description">Sign in securely with a one-time email code.</p>
+                  <label className="tqi-login-label" htmlFor="login-email">Work Email Address</label>
+                  <div className="tqi-login-input-wrap">
+                    <Mail size={16} weight="light" className="tqi-login-input-icon" />
+                    <input
+                      id="login-email"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={identifier}
+                      onChange={(event) => { setIdentifier(event.target.value); setErrorMessage(null); }}
+                      placeholder="name@college.org"
+                      className="tqi-login-input"
+                    />
+                  </div>
+                  <button type="submit" disabled={isLoading} className="tqi-login-primary tqi-otp-submit">
+                    {isLoading ? <><TqiLoadingMark /><span>Sending OTP…</span></> : <><span>Send OTP</span><ArrowRight size={16} weight="light" /></>}
+                  </button>
+                  <p className="tqi-otp-security-note"><ShieldCheck size={15} weight="light" /> Secure, one-time verification · 10-minute validity</p>
+                </form>
+              )}
+
+              {otpStep === 'sent' && (
+                <div className="tqi-otp-step tqi-otp-step-sent" role="status" aria-live="polite">
+                  <div className="tqi-otp-success-icon"><CheckCircle2 size={38} weight="fill" /></div>
+                  <div className="tqi-otp-step-indicator"><span data-complete="true"><CheckCircle2 size={14} weight="fill" /></span><i /><span data-active="true">2</span><i /><span>3</span></div>
+                  <h2 className="tqi-otp-title">OTP Sent Successfully!</h2>
+                  <p className="tqi-otp-description">We’ve sent a verification code to your registered email.</p>
+                  <div className="tqi-otp-address"><Mail size={16} weight="light" /><span>{identifier.trim()}</span></div>
+                  <p className="tqi-otp-expiry-note"><Clock size={16} weight="light" /> Valid for <strong>{Math.floor(otpExpiresIn / 60)}:{String(otpExpiresIn % 60).padStart(2, '0')}</strong></p>
+                  <button type="button" className="tqi-login-primary tqi-otp-submit" onClick={() => { setErrorMessage(null); setOtpStep('verify'); }}>
+                    <span>Continue to Verify OTP</span><ArrowRight size={16} weight="light" />
+                  </button>
+                  <button type="button" className="tqi-login-link tqi-otp-resend" disabled={isLoading || otpResendCooldown > 0} onClick={() => void handleLoginOtpResend()}>
+                    <RefreshCw size={14} weight="light" />
+                    {isLoading ? 'Sending…' : otpResendCooldown > 0 ? `Resend OTP in ${otpResendCooldown}s` : 'Resend OTP'}
+                  </button>
+                  <button type="button" className="tqi-login-link tqi-otp-back" onClick={() => { setOtpStep('email'); setOtp(''); setOtpExpiresIn(0); setOtpResendCooldown(0); setErrorMessage(null); }}>
+                    Change email address
+                  </button>
+                </div>
+              )}
+
+              {otpStep === 'verify' && (
+                <form onSubmit={handleSubmit} autoComplete="one-time-code" className="tqi-otp-step tqi-otp-step-verify">
+                  <div className="tqi-otp-step-indicator"><span data-complete="true"><CheckCircle2 size={14} weight="fill" /></span><i /><span data-complete="true"><CheckCircle2 size={14} weight="fill" /></span><i /><span data-active="true">3</span></div>
+                  <h2 className="tqi-otp-title">Verify OTP</h2>
+                  <p className="tqi-otp-description">Enter the six-digit code sent to</p>
+                  <div className="tqi-otp-address"><Mail size={16} weight="light" /><span>{identifier.trim()}</span></div>
+                  <div className="tqi-otp-verify-heading">
+                    <label className="tqi-login-label" htmlFor="login-otp-0">Enter OTP</label>
+                    <span className={`tqi-otp-countdown${otpExpiresIn < 60 ? ' is-expiring' : ''}`} role="timer" aria-label="OTP expiry countdown">
+                      <Clock size={15} weight="light" /> {Math.floor(otpExpiresIn / 60)}:{String(otpExpiresIn % 60).padStart(2, '0')} remaining
+                    </span>
+                  </div>
+                  <div className="tqi-otp-digit-row" role="group" aria-label="Six-digit verification code">
+                    {Array.from({ length: 6 }, (_, index) => (
+                      <input
+                        key={index}
+                        ref={(element) => { otpInputRefs.current[index] = element; }}
+                        id={`login-otp-${index}`}
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete={index === 0 ? 'one-time-code' : 'off'}
+                        aria-label={`OTP digit ${index + 1}`}
+                        maxLength={1}
+                        value={otp[index] === ' ' ? '' : otp[index] || ''}
+                        disabled={isLoading || otpExpiresIn <= 0}
+                        onChange={(event) => updateOtpDigit(index, event.target.value)}
+                        onPaste={pasteOtp}
+                        onKeyDown={(event) => navigateOtpInput(event, index)}
+                        className="tqi-otp-digit"
+                      />
+                    ))}
+                  </div>
+                  {otpExpiresIn <= 0 && <p className="tqi-otp-expired" role="alert">This code expired. Resend a new OTP to continue.</p>}
+                  <button type="submit" disabled={isLoading || otpExpiresIn <= 0 || otp.trim().length !== 6} className="tqi-login-primary tqi-otp-submit">
+                    {isLoading ? <><TqiLoadingMark /><span>Verifying…</span></> : <><span>Verify &amp; Sign In</span><ArrowRight size={16} weight="light" /></>}
+                  </button>
+                  <button type="button" className="tqi-login-link tqi-otp-resend" disabled={isLoading || otpResendCooldown > 0} onClick={() => void handleLoginOtpResend()}>
+                    <RefreshCw size={14} weight="light" />
+                    {isLoading ? 'Sending…' : otpResendCooldown > 0 ? `Resend OTP in ${otpResendCooldown}s` : 'Resend OTP'}
+                  </button>
+                  <button type="button" className="tqi-login-link tqi-otp-back" onClick={() => { setOtpStep('sent'); setOtp(''); setErrorMessage(null); }}>Back</button>
+                </form>
+              )}
+            </>
+          ) : (
+          <form onSubmit={handleSubmit} autoComplete="off" className="tqi-password-form">
             <div style={{ marginBottom: '0.85rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <label className="tqi-login-label" htmlFor="login-email">Work email</label>
-                {activeMethod === 'otp' && otpRequested && (
-                  <button
-                    type="button"
-                    className="tqi-login-link"
-                    onClick={() => { setOtpRequested(false); setOtp(''); setOtpResendCooldown(0); setErrorMessage(null); }}
-                  >
-                    Change email
-                  </button>
-                )}
               </div>
               <div className="tqi-login-input-wrap">
                 <Mail size={16} weight="light" className="tqi-login-input-icon" />
@@ -490,16 +654,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   required
                   autoComplete="off"
                   value={identifier}
-                  onChange={(e) => { setIdentifier(e.target.value); setOtpRequested(false); setOtp(''); setErrorMessage(null); }}
-                  readOnly={activeMethod === 'otp' && otpRequested}
+                  onChange={(e) => { setIdentifier(e.target.value); setErrorMessage(null); }}
                   placeholder="name@college.org"
                   className="tqi-login-input"
                 />
               </div>
             </div>
 
-            {activeMethod === 'password' ? (
-              <div style={{ marginBottom: '0.85rem' }}>
+            <div style={{ marginBottom: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <label className="tqi-login-label" htmlFor="login-password" style={{ marginBottom: 0 }}>Password</label>
                   <button
@@ -531,48 +693,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     {showPassword ? <EyeOff size={16} weight="light" /> : <Eye size={16} weight="light" />}
                   </button>
                 </div>
-              </div>
-            ) : (
-              <div style={{ marginBottom: '0.85rem' }}>
-                {otpRequested && (
-                  <div className="tqi-login-otp-success" role="status">
-                    <CheckCircle2 size={17} weight="fill" />
-                    <span>If your account is registered, a 6-digit sign-in code has been sent to your inbox. It expires in 10 minutes.</span>
-                  </div>
-                )}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <label className="tqi-login-label" htmlFor="login-otp" style={{ marginBottom: 0 }}>6-digit verification code</label>
-                  {otpRequested && (
-                    <button
-                      type="button"
-                      onClick={() => void handleLoginOtpResend()}
-                      disabled={isLoading || otpResendCooldown > 0}
-                      className="tqi-login-link"
-                    >
-                      {isLoading ? 'Sending…' : otpResendCooldown > 0 ? `Resend in 0:${String(otpResendCooldown).padStart(2, '0')}` : 'Resend code'}
-                    </button>
-                  )}
-                </div>
-                <input
-                  id="login-otp"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={6}
-                  pattern="\d{6}"
-                  aria-label="6-digit verification code"
-                  disabled={!otpRequested || isLoading}
-                  value={otp}
-                  onChange={(e) => { setOtp(e.target.value.replace(/\D/g, '').slice(0, 6)); setErrorMessage(null); }}
-                  placeholder="••••••"
-                  className="tqi-login-input tqi-num tqi-login-otp-input"
-                />
-                <span className="tqi-login-otp-help">
-                  {otpRequested ? `Enter the code sent to ${identifier.trim()}. Expires in 10 minutes; resend available after 60 seconds.` : 'Enter your email first, then we’ll send a secure sign-in code.'}
-                </span>
-              </div>
-            )}
-
+            </div>
             <label className="tqi-login-checkbox" style={{ margin: '0.4rem 0 1rem' }}>
               <input
                 type="checkbox"
@@ -591,11 +712,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               {isLoading ? (
                 <>
                   <TqiLoadingMark />
-                  <span>{activeMethod === 'otp' && !otpRequested ? 'Sending code…' : 'Signing you in…'}</span>
+                  <span>Signing you in…</span>
                 </>
               ) : (
                 <>
-                  <span>{activeMethod === 'otp' && !otpRequested ? 'Send OTP' : 'Sign in'}</span>
+                  <span>Sign in</span>
                   <ArrowRight size={16} weight="light" />
                 </>
               )}
@@ -605,6 +726,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               By signing in you agree to the <a href="#terms">Terms</a> and <a href="#privacy">Privacy Policy</a>.
             </p>
           </form>
+          )}
         </div>
       </section>
 

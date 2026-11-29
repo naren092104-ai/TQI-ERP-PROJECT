@@ -6,6 +6,16 @@ interface Env {
   JWT_SECRET: string;
   BACKEND_API_URL?: string;
   EMAIL_WEBHOOK_URL?: string;
+  OTP_FROM_EMAIL?: string;
+  EMAIL?: {
+    send: (message: {
+      to: string;
+      from: { email: string; name: string };
+      subject: string;
+      text: string;
+      html: string;
+    }) => Promise<{ messageId: string }>;
+  };
   CORS_ORIGINS?: string;
 }
 
@@ -30,6 +40,34 @@ const generateSixDigitOtp = () => {
     value = crypto.getRandomValues(new Uint32Array(1))[0];
   } while (value >= 4_294_000_000);
   return String(value % 1_000_000).padStart(6, '0');
+};
+
+const safeMailErrorCode = (error: unknown) => {
+  const code = String((error as { code?: unknown } | null)?.code || 'UNKNOWN');
+  return /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'UNKNOWN';
+};
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (character) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[character] || character));
+
+const sendWorkerLoginOtp = async (env: Env, recipient: string, name: string, otp: string) => {
+  if (!env.EMAIL) throw Object.assign(new Error('Cloudflare Email Sending is not bound to this Worker.'), { code: 'EMAIL_BINDING_MISSING' });
+  const from = String(env.OTP_FROM_EMAIL || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(from)) {
+    throw Object.assign(new Error('OTP_FROM_EMAIL is missing or invalid.'), { code: 'EMAIL_SENDER_NOT_CONFIGURED' });
+  }
+
+  const safeName = escapeHtml(name || 'TQI user');
+  const text = `Hello ${name || 'TQI user'},\n\nYour Talent Quest for India sign-in code is ${otp}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f6fb;font-family:Arial,sans-serif;color:#14213d"><main style="max-width:520px;margin:32px auto;padding:32px;background:#fff;border:1px solid #e4e9f2;border-radius:16px"><p style="margin:0 0 8px;color:#2948cc;font-weight:700;letter-spacing:.08em">TALENT QUEST FOR INDIA</p><h1 style="font-size:22px;margin:0 0 16px">Your sign-in code</h1><p>Hello ${safeName}, use this one-time code to sign in:</p><p style="margin:24px 0;padding:16px;text-align:center;border-radius:12px;background:#f1f5ff;color:#1838c8;font-size:32px;font-weight:700;letter-spacing:.4em">${otp}</p><p>This code expires in <strong>10 minutes</strong>. If you did not request it, ignore this email.</p></main></body></html>`;
+  return env.EMAIL.send({
+    to: recipient,
+    from: { email: from, name: 'TQI Secure Access' },
+    subject: 'Your TQI sign-in verification code',
+    text,
+    html,
+  });
 };
 
 const supabaseHeaders = (env: Env) => ({
@@ -415,7 +453,14 @@ export default {
       const body = await request.json() as any;
       const email = String(body.email || '').trim().toLowerCase();
       if (!email) return json({ success: false, error: 'Email is required.' }, 400, headers);
+      const requestId = crypto.randomUUID();
+      const logOtpFailure = (stage: string, details: Record<string, unknown> = {}) => {
+        console.error(JSON.stringify({ event: 'auth.otp.request_failed', requestId, stage, ...details }));
+      };
+      let stage = 'user_lookup';
+      let otpStored = false;
 
+      try {
       const generic = {
         success: true,
         otpRequired: true,
@@ -425,66 +470,101 @@ export default {
       const userResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/users?email=eq.${encodeURIComponent(email)}&select=id,name,email,role,status`, {
         headers: supabaseHeaders(env),
       });
-      const users = await userResponse.json() as any[];
-      if (!users.length) return json(generic, 200, headers);
+      const users = await userResponse.json().catch(() => null) as any;
+      if (!userResponse.ok || !Array.isArray(users)) {
+        logOtpFailure('user_lookup', { status: userResponse.status });
+        return json({ success: false, error: 'Unable to verify this account right now. Please try again.', requestId }, 503, headers);
+      }
+      if (!users.length) return json({ success: false, error: 'No active account is registered with this email.', code: 'ACCOUNT_NOT_FOUND', requestId }, 404, headers);
 
       const user = users[0];
       const isSuperAdmin = ['super admin', 'super_admin'].includes(String(user.role || '').trim().toLowerCase());
-      if (!isSuperAdmin && String(user.status || '').trim().toLowerCase() !== 'active') return json(generic, 200, headers);
+      if (!isSuperAdmin && String(user.status || '').trim().toLowerCase() !== 'active') {
+        return json({ success: false, error: 'No active account is registered with this email.', code: 'ACCOUNT_NOT_FOUND', requestId }, 404, headers);
+      }
 
       const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      stage = 'rate_limit_lookup';
       const recentResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&created_at=gte.${encodeURIComponent(cutoff)}&select=created_at&order=created_at.desc&limit=5`, {
         headers: supabaseHeaders(env),
       });
-      if (!recentResponse.ok) return json({ success: false, error: 'Unable to request a verification code. Please try again.' }, 503, headers);
-      const recentRows = await recentResponse.json() as any[];
+      const recentRows = await recentResponse.json().catch(() => null) as any;
+      if (!recentResponse.ok || !Array.isArray(recentRows)) {
+        logOtpFailure('rate_limit_lookup', { status: recentResponse.status });
+        return json({ success: false, error: 'Unable to request a verification code right now. Please try again.', requestId }, 503, headers);
+      }
       const latestRequest = recentRows[0]?.created_at ? new Date(recentRows[0].created_at).getTime() : 0;
-      if (recentRows.length >= 5 || (latestRequest && Date.now() - latestRequest < 60_000)) return json(generic, 200, headers);
+      if (recentRows.length >= 5) {
+        return json({ success: false, error: 'Too many verification requests. Please try again later.', code: 'OTP_RATE_LIMITED', requestId }, 429, headers);
+      }
+      if (latestRequest && Date.now() - latestRequest < 60_000) {
+        const retryAfterSeconds = Math.ceil((60_000 - (Date.now() - latestRequest)) / 1000);
+        return json({ success: false, error: `Please wait ${retryAfterSeconds} seconds before requesting another code.`, code: 'OTP_RESEND_COOLDOWN', retryAfterSeconds, requestId }, 429, headers);
+      }
 
       const otp = generateSixDigitOtp();
       const otpHash = await bcrypt.hash(otp, 12);
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-      await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
+      const expiresAtMs = Date.now() + 10 * 60 * 1000;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      stage = 'revoke_previous_code';
+      const revokeResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
         method: 'PATCH',
         headers: supabaseHeaders(env),
         body: JSON.stringify({ used_at: new Date().toISOString() }),
       });
+      if (!revokeResponse.ok) {
+        logOtpFailure('revoke_previous_code', { status: revokeResponse.status });
+        return json({ success: false, error: 'Unable to prepare a new verification code. Please try again.', requestId }, 503, headers);
+      }
+      stage = 'store_code';
       const otpResponse = await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps`, {
         method: 'POST',
         headers: { ...supabaseHeaders(env), Prefer: 'return=minimal' },
         body: JSON.stringify({ email, otp_hash: otpHash, expires_at: expiresAt, attempts: 0 }),
       });
-      if (!otpResponse.ok) return json({ success: false, error: 'Unable to create verification code.' }, 503, headers);
+      if (!otpResponse.ok) {
+        const providerError = await otpResponse.json().catch(() => null) as any;
+        logOtpFailure('store_code', { status: otpResponse.status, databaseCode: String(providerError?.code || 'UNKNOWN').slice(0, 40) });
+        return json({ success: false, error: 'Unable to create a verification code. Please try again.', requestId }, 503, headers);
+      }
+      otpStored = true;
 
-      const backendApiUrl = (env.BACKEND_API_URL || 'https://tqi.autorevives.com/api').replace(/\/+$/, '');
       try {
-        const emailResponse = await fetch(`${backendApiUrl}/internal/login-otp-email`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${env.JWT_SECRET}`,
-          },
-          body: JSON.stringify({ recipient: email, name: user.name || 'TQI user', otp }),
-        });
-        const emailResult = await emailResponse.json().catch(() => null) as any;
-        if (!emailResponse.ok || emailResult?.success !== true || emailResult?.emailSent !== true) {
+        stage = 'email_delivery';
+        const delivery = await sendWorkerLoginOtp(env, email, String(user.name || 'TQI user'), otp);
+        if (!delivery?.messageId) throw Object.assign(new Error('Email provider did not accept the message.'), { code: 'EMAIL_ACCEPTANCE_MISSING' });
+        console.log(JSON.stringify({ event: 'auth.otp.email_accepted', requestId }));
+      } catch (error) {
+        const providerCode = safeMailErrorCode(error);
+        logOtpFailure('email_delivery', { providerCode });
+        await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
+            method: 'PATCH',
+            headers: supabaseHeaders(env),
+            body: JSON.stringify({ used_at: new Date().toISOString() }),
+        }).catch(() => undefined);
+        const message = providerCode === 'EMAIL_BINDING_MISSING' || providerCode === 'EMAIL_SENDER_NOT_CONFIGURED'
+          ? 'Email delivery is not configured for this service. Please contact the administrator.'
+          : providerCode === 'E_SENDER_DOMAIN_NOT_AVAILABLE' || providerCode === 'E_SENDER_DOMAIN_NOT_CONFIGURED' || providerCode === 'E_SENDER_NOT_VERIFIED'
+            ? 'The sign-in email sender is not verified yet. Please contact the administrator.'
+            : providerCode === 'E_RECIPIENT_PLAN_RESTRICTED'
+              ? 'The email service is not enabled for this recipient. Please contact the administrator.'
+              : 'Unable to send the verification email. Please try again later.';
+        return json({ success: false, error: message, requestId, code: 'OTP_EMAIL_UNAVAILABLE' }, 503, headers);
+      }
+
+      return json({ ...generic, requestId, expiresAt, expiresInSeconds: Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000)) }, 200, headers);
+      } catch (error) {
+        const code = safeMailErrorCode(error);
+        logOtpFailure(stage, { providerCode: code });
+        if (otpStored) {
           await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
             method: 'PATCH',
             headers: supabaseHeaders(env),
             body: JSON.stringify({ used_at: new Date().toISOString() }),
-          });
-          return json({ success: false, error: 'Unable to send verification code. Please try again.' }, 503, headers);
+          }).catch(() => undefined);
         }
-      } catch {
-        await fetch(`${env.SUPABASE_URL}/rest/v1/auth_otps?email=eq.${encodeURIComponent(email)}&used_at=is.null`, {
-          method: 'PATCH',
-          headers: supabaseHeaders(env),
-          body: JSON.stringify({ used_at: new Date().toISOString() }),
-        }).catch(() => undefined);
-        return json({ success: false, error: 'Unable to send verification code. Please try again.' }, 503, headers);
+        return json({ success: false, error: 'Unable to process the verification request. Please try again.', requestId, code: 'OTP_REQUEST_UNAVAILABLE' }, 503, headers);
       }
-
-      return json(generic, 200, headers);
     }
 
     const dashboardReads: Record<string, { table: string; responseKey: string }> = {
